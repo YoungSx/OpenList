@@ -202,6 +202,12 @@ func Build(source string, probe SourceProbe, profile Profile, segDur int, startT
 	if startTime > 0.001 {
 		args = append(args, "-output_ts_offset", fmt.Sprintf("%.3f", startTime))
 	}
+	if duration > 0.001 {
+		// A chunk starts a new TS muxer. Signal its counter reset and keep
+		// the same timestamp origin even when the first encoder DTS is negative.
+		args = append(args, "-avoid_negative_ts", "disabled",
+			"-hls_segment_options", "mpegts_flags=+initial_discontinuity:avoid_negative_ts=disabled")
+	}
 	args = append(args,
 		"-f", "hls",
 		"-hls_time", strconv.Itoa(segDur),

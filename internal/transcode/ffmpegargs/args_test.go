@@ -66,6 +66,23 @@ func TestHLSCopyAudioUsesBrowserCompatibleEncoding(t *testing.T) {
 	if slices.Contains(args, "-max_interleave_delta") {
 		t.Fatalf("software encoder received hardware packet policy: %v", args)
 	}
+	if slices.Contains(args, "-avoid_negative_ts") || slices.Contains(args, "-hls_segment_options") {
+		t.Fatalf("whole-file HLS received independent-chunk timestamps: %v", args)
+	}
+}
+
+func TestIndependentChunksKeepTheSameMuxClock(t *testing.T) {
+	for _, start := range []float64{0, 4} {
+		args, err := Build("input.mp4", SourceProbe{FrameRate: "25/1"}, Profile{VideoCodec: "h264"},
+			2, start, 4, int(start/2), "seg-%d.ts", "index.m3u8", v4l2m2m.Caps{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if value(args, "-avoid_negative_ts") != "disabled" ||
+			value(args, "-hls_segment_options") != "mpegts_flags=+initial_discontinuity:avoid_negative_ts=disabled" {
+			t.Fatalf("chunk at %.0f seconds does not preserve the mux clock: %v", start, args)
+		}
+	}
 }
 
 func TestHardwareSeekUsesCorrectOutputTimeline(t *testing.T) {

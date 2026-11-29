@@ -74,8 +74,13 @@ func TestTranscodeReadsDoNotRestartTerminalJobs(t *testing.T) {
 			if response.Code != tc.code || job.GetStatus() != tc.status || job.WaitReady() != ready {
 				t.Fatalf("read restarted its encoder: code=%d status=%s", response.Code, job.GetStatus())
 			}
-			if tc.code == http.StatusInternalServerError && !strings.Contains(response.Body.String(), "rate budget exceeded") {
-				t.Fatalf("encoding failure was lost: %s", response.Body.String())
+			if tc.code == http.StatusInternalServerError {
+				if response.Body.String() != playbackFailure {
+					t.Fatal("unexpected public playback error")
+				}
+				if job.GetError() != "rate budget exceeded" {
+					t.Fatal("encoding failure was lost from the job diagnostics")
+				}
 			}
 		}
 	}
@@ -110,7 +115,8 @@ func TestPlaybackStatusDoesNotExposeWorkerCredentials(t *testing.T) {
 		if err := json.Unmarshal(out.Body.Bytes(), &value); err != nil {
 			t.Fatal(err)
 		}
-		if out.Code != 200 || value["status"] != "failed" || out.Header().Get("Cache-Control") != "no-store" {
+		if out.Code != 200 || value["status"] != "failed" || value["error"] != playbackFailure ||
+			out.Header().Get("Cache-Control") != "no-store" {
 			t.Fatal(out.Body.String())
 		}
 		if strings.Contains(out.Body.String(), "private") || strings.Contains(out.Body.String(), job.CallbackToken) {

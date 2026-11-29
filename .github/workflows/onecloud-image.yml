@@ -38,6 +38,17 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then version=${GITHUB_REF_NAME#onecloud-}; fi
           mkdir -p build
           bash scripts/build-onecloud-image.sh openlist-frontend build/onecloud-release "$version"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: arm
+      - name: Verify packaged HLS playback
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+          image=$(sed -n 's/^image=//p' build/onecloud-release/PROVENANCE)
+          python3 scripts/test-onecloud-playback.py "$image"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: onecloud-armv7-release

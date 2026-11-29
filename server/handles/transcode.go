@@ -308,6 +308,8 @@ func firstSegmentTimeout(job *transcode.Job) time.Duration {
 	return timeout
 }
 
+const playbackFailure = "transcode failed; check server diagnostics"
+
 // TCStatus returns a read-only playback snapshot.
 func TCStatus(c *gin.Context) {
 	job, ok := transcode.Default().Scheduler.Get(c.Param("job"))
@@ -323,7 +325,7 @@ func TCStatus(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	// FFmpeg diagnostics may contain signed source URLs; keep details admin-only.
 	if jobError != "" {
-		jobError = "transcode failed; check server diagnostics"
+		jobError = playbackFailure
 	}
 	c.JSON(http.StatusOK, gin.H{"status": status, "error": jobError, "warning": warning, "effective_profile": profile})
 }
@@ -395,7 +397,7 @@ func TCPlaylist(c *gin.Context) {
 	// 这里只记下 quotaBlocked，交给切片请求在「缓存也没有」时才返回 429。
 	quotaBlocked := false
 	if job.GetStatus() == transcode.JobFailed {
-		c.String(http.StatusInternalServerError, "transcode failed: "+job.GetError())
+		c.String(http.StatusInternalServerError, playbackFailure)
 		return
 	}
 	if st := job.GetStatus(); (st == transcode.JobCancelled || st == transcode.JobFinished) &&
@@ -418,7 +420,7 @@ func TCPlaylist(c *gin.Context) {
 		}
 	}
 	if job.GetStatus() == transcode.JobFailed {
-		c.String(http.StatusInternalServerError, "transcode failed: "+job.GetError())
+		c.String(http.StatusInternalServerError, playbackFailure)
 		return
 	}
 	apiURL := common.GetApiUrlFromRequest(c.Request)
@@ -471,7 +473,7 @@ func TCSegment(c *gin.Context) {
 	info, err := cache.GetSegment(jobID, profile, seq)
 	if err != nil {
 		if job.GetStatus() == transcode.JobFailed {
-			c.String(http.StatusInternalServerError, "transcode failed: "+job.GetError())
+			c.String(http.StatusInternalServerError, playbackFailure)
 			return
 		}
 		// Cached immutable segments must not restart and overwrite their encoder output.
@@ -498,10 +500,10 @@ func TCSegment(c *gin.Context) {
 		if err != nil {
 			fmt.Printf("[tc-segment] req seq=%d FAILED after %.1fs: %v\n", seq, time.Since(waitStart).Seconds(), err)
 			if job.GetStatus() == transcode.JobFailed {
-				c.String(http.StatusInternalServerError, "transcode failed: "+job.GetError())
+				c.String(http.StatusInternalServerError, playbackFailure)
 				return
 			}
-			c.String(http.StatusNotFound, "segment not available: "+err.Error())
+			c.String(http.StatusNotFound, "segment not available")
 			return
 		}
 		fmt.Printf("[tc-segment] req seq=%d ready after %.1fs\n", seq, time.Since(waitStart).Seconds())
@@ -514,13 +516,15 @@ func TCSegment(c *gin.Context) {
 	// 与 gin 已写入的响应头冲突，导致 HLS.js 收到异常数据触发 bufferAppendError。
 	f, err := os.Open(info.Path)
 	if err != nil {
-		c.String(http.StatusInternalServerError, "open segment: "+err.Error())
+		fmt.Printf("[tc-segment] open failed: %v\n", err)
+		c.String(http.StatusInternalServerError, "segment not available")
 		return
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil {
-		c.String(http.StatusInternalServerError, "stat segment: "+err.Error())
+		fmt.Printf("[tc-segment] stat failed: %v\n", err)
+		c.String(http.StatusInternalServerError, "segment not available")
 		return
 	}
 	c.DataFromReader(http.StatusOK, fi.Size(), "video/mp2t", f, nil)
