@@ -115,6 +115,30 @@ including retired experiments which are not compatibility instructions.
 
 ## Rebuild after cloning
 
+The [OneCloud ARMv7 image workflow](../../../.github/workflows/onecloud-image.yml)
+pins the frontend commit and Node version, uses the Go toolchain from
+`go.mod` and the pnpm version from the frontend manifest. It builds a
+fresh frontend from the lockfile and embeds it in the statically linked
+backend. It checks that the image contains that backend and that both
+FFmpeg executables are byte-identical to those in the pinned official base.
+
+Ordinary branch builds attach the image, worker, source archives, licenses,
+provenance and checksums to the workflow run. A `onecloud-v*` tag publishes
+the verified assets as a versioned GitHub Release. To load the image,
+download the release assets, run `sha256sum -c SHA256SUMS`, then run
+`docker load --input openlist-onecloud-armv7.tar.gz`. `PROVENANCE` records
+the image ID and the exact backend and frontend commits.
+
+For a local image build, place the two checkouts at those commits, install
+the versions from the workflow and run this from the backend checkout.
+
+```sh
+mkdir -p build
+bash scripts/build-onecloud-image.sh ../OpenList-Frontend build/onecloud-release v4.2.10-onecloud.1
+```
+
+### Building just the binaries
+
 Use Go from `go.mod` and the matching frontend branch, rather than the upstream
 frontend release selected by default in `build.sh`. In a fresh backend checkout:
 

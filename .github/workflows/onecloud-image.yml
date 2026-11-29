@@ -1,0 +1,68 @@
+name: OneCloud ARMv7 image
+
+on:
+  push:
+    branches: [feat/transcode-v4l2m2m]
+    tags: ['onecloud-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: YoungSx/OpenList-Frontend
+          ref: 1b8dac5149587d3b993e9312c99a915f5a3c1ae1
+          path: openlist-frontend
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24.14.1'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          package_json_file: openlist-frontend/package.json
+      - name: Build and verify image and source bundle
+        run: |
+          version="v0.0.0-ci.${GITHUB_SHA:0:12}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version=${GITHUB_REF_NAME#onecloud-}; fi
+          mkdir -p build
+          bash scripts/build-onecloud-image.sh openlist-frontend build/onecloud-release "$version"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: onecloud-armv7-release
+          path: build/onecloud-release/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/onecloud-v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: onecloud-armv7-release
+      - name: Publish verified image and corresponding sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          grep -Fx "backend=$GITHUB_SHA" PROVENANCE
+          grep -Fx "image=openlist-onecloud:${GITHUB_REF_NAME#onecloud-}" PROVENANCE
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --latest=false \
+            --notes 'Verify SHA256SUMS and load openlist-onecloud-armv7.tar.gz with docker load. PROVENANCE records the backend, embedded frontend, and official base image. FFmpeg and ffprobe were compared byte for byte with the base. The worker is a separate ARMv7 binary.' \
+            PROVENANCE SHA256SUMS backend-LICENSE frontend-LICENSE backend-source.tar.gz frontend-source.tar.gz \
+            openlist-onecloud-armv7.tar.gz openlist-worker-armv7 runtime-binaries.sha256
