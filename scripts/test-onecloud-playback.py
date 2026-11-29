@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Exercise the packaged server with a private, disposable media library."""
 
+import argparse
 import json
 import os
 from pathlib import Path
 import secrets
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 import time
 from urllib.error import HTTPError, URLError
@@ -53,7 +53,67 @@ def check_media(directory, manifest, payloads):
     assert abs(audio_samples / 48000 - 11.28) < .15
 
 
-def check_playback(container, directory):
+def check_browser(base, token, chromium):
+    from playwright.sync_api import sync_playwright
+
+    ready = """() => {
+        const video = document.querySelector("video");
+        return video?.readyState >= 2 && video.videoWidth === 320 && Number.isFinite(video.duration);
+    }"""
+    play = """async () => {
+        const video = document.querySelector("video");
+        video.muted = true;
+        await video.play();
+    }"""
+    responses = []
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=chromium,
+            args=["--disable-dev-shm-usage", "--autoplay-policy=no-user-gesture-required"])
+        try:
+            context = browser.new_context()
+            context.add_init_script("localStorage.setItem('token', " + json.dumps(token) + ")")
+            page = context.new_page()
+            page.on("response", lambda response: responses.append(
+                (Path(urlsplit(response.url).path).name, response.status))
+                if "/tc/" in urlsplit(response.url).path else None)
+            page.goto(base + "/acceptance", wait_until="domcontentloaded")
+            page.get_by_text("browser01.mp4", exact=True).click()
+            page.wait_for_function(ready)
+            page.evaluate(play)
+            page.wait_for_function("document.querySelector('video').currentTime > .3")
+            for at in (9.4, 1.2):
+                page.evaluate("""at => {
+                    const video = document.querySelector("video");
+                    video.pause();
+                    video.currentTime = at;
+                }""", at)
+                page.wait_for_function("""at => {
+                    const video = document.querySelector("video");
+                    return video && !video.seeking && video.readyState >= 2 &&
+                        Math.abs(video.currentTime - at) < .15;
+                }""", arg=at)
+                page.evaluate(play)
+                page.wait_for_function("at => document.querySelector('video').currentTime > at + .25", arg=at)
+            assert page.evaluate("""() => {
+                const video = document.querySelector("video");
+                return !video.error && Math.abs(video.duration - 11.28) < .15 &&
+                    video.getVideoPlaybackQuality().totalVideoFrames > 10;
+            }""")
+            assert ("master.m3u8", 200) in responses and ("seg-4.ts", 200) in responses
+            page.evaluate("window.previousVideo = document.querySelector('video')")
+            page.locator(".art-control-next-button").click(force=True)
+            page.wait_for_url("**/browser02.mp4**")
+            page.wait_for_function("window.previousVideo && !window.previousVideo.isConnected")
+            page.wait_for_function(ready)
+            page.evaluate(play)
+            page.wait_for_function("document.querySelector('video').currentTime > .3")
+            assert responses.count(("master.m3u8", 200)) >= 2
+            print("Chromium HLS passed: playback, seeks and adjacent video replacement")
+        finally:
+            browser.close()
+
+
+def check_playback(container, directory, chromium):
     base = "http://" + output("docker", "port", container, "5244/tcp")
     token = ""
 
@@ -117,10 +177,13 @@ def check_playback(container, directory):
     assert status["status"] == "cancelled"
     reopened = api("/api/fs/transcode/play", request)
     assert reopened["transcode"] and reopened["job_id"] != cancelled["job_id"]
+    api("/api/admin/transcode/cancel", {"job_id": reopened["job_id"]})
     print("HLS passed: 282 frames, six segments, seek, cache hit, cancel and reopen")
+    if chromium:
+        check_browser(base, token, chromium)
 
 
-def main(image):
+def main(image, chromium):
     with TemporaryDirectory(prefix="openlist-playback-") as temp:
         directory = Path(temp)
         state, media = directory / "state", directory / "media"
@@ -132,13 +195,16 @@ def main(image):
                         "-c:v", "libx264", "-preset", "ultrafast", "-g", "25", "-bf", "0",
                         "-c:a", "aac", media / "sample.mp4"], check=True, timeout=20)
         (media / "cancel.mp4").hardlink_to(media / "sample.mp4")
+        if chromium:
+            for name in ("browser01.mp4", "browser02.mp4"):
+                (media / name).hardlink_to(media / "sample.mp4")
         container = output("docker", "run", "--rm", "--pull=never", "--platform", "linux/arm/v7",
                            "--entrypoint", "/opt/openlist/openlist", "--user", f"{os.getuid()}:{os.getgid()}",
                            "--mount", f"type=bind,src={state},dst=/state",
                            "--mount", f"type=bind,src={media},dst=/fixtures,readonly",
                            "-p", "127.0.0.1::5244", "-d", image, "--data", "/state", "server")
         try:
-            check_playback(container, directory)
+            check_playback(container, directory, chromium)
         except HTTPError as error:
             raise RuntimeError(f"unexpected playback HTTP status {error.code}") from None
         finally:
@@ -147,4 +213,8 @@ def main(image):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image")
+    parser.add_argument("--chromium", help="also test the embedded player with this Chromium executable")
+    args = parser.parse_args()
+    main(args.image, args.chromium)

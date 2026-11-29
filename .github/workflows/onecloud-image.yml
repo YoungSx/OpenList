@@ -48,7 +48,11 @@ jobs:
             sudo apt-get install -y ffmpeg
           fi
           image=$(sed -n 's/^image=//p' build/onecloud-release/PROVENANCE)
-          python3 scripts/test-onecloud-playback.py "$image"
+          chromium=$(command -v google-chrome)
+          browser_env="$RUNNER_TEMP/onecloud-playback"
+          python3 -m venv "$browser_env"
+          "$browser_env/bin/pip" install playwright==1.60.0
+          "$browser_env/bin/python" scripts/test-onecloud-playback.py "$image" --chromium "$chromium"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: onecloud-armv7-release

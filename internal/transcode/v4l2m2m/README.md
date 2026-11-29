@@ -121,6 +121,9 @@ pins the frontend commit and Node version, uses the Go toolchain from
 fresh frontend from the lockfile and embeds it in the statically linked
 backend. It checks that the image contains that backend and that both
 FFmpeg executables are byte-identical to those in the pinned official base.
+The workflow starts the packaged image with a disposable library. It checks
+segment timestamps, short-tail playback, seeks, cancellation and reopening.
+Chromium exercises the embedded player, including replacement during playback.
 
 Ordinary branch builds attach the image, worker, source archives, licenses,
 provenance and checksums to the workflow run. A `onecloud-v*` tag publishes
@@ -135,6 +138,7 @@ the versions from the workflow and run this from the backend checkout.
 ```sh
 mkdir -p build
 bash scripts/build-onecloud-image.sh ../OpenList-Frontend build/onecloud-release v4.2.10-onecloud.1
+python3 scripts/test-onecloud-playback.py openlist-onecloud:v4.2.10-onecloud.1
 ```
 
 ### Building just the binaries
