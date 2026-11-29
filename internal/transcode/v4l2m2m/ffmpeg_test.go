@@ -26,7 +26,10 @@ func TestDetectForFFmpegRefreshesChangedExecutable(t *testing.T) {
 		t.Skip("fake executable uses a shell script")
 	}
 	h := newFakeHost()
-	h.add("/dev/video0", 1, s805)
+	candidate := s805
+	candidate.DecodeBuffers = map[string]QueueBuffers{"H264": {Capture: 24, Output: 2}, "HEVC": {Capture: 24, Output: 2}}
+	candidate.EncodeBuffers = map[string]QueueBuffers{"H264": {Output: 4}}
+	h.add("/dev/video0", 1, candidate)
 	previous := system
 	system = &registry{host: h, devices: map[string]device{}}
 	t.Cleanup(func() { system = previous })
@@ -44,6 +47,10 @@ func TestDetectForFFmpegRefreshesChangedExecutable(t *testing.T) {
 			caps.Decoder("h264", "yuv420p", 1920, 1080) != "" ||
 			caps.Encoder("h264", 1920, 1080, "") != "h264_v4l2m2m" {
 			t.Fatalf("device and executable capabilities not intersected: %s", caps)
+		}
+		if caps.DecodeBuffers["HEVC"].Capture != 24 || caps.EncodeBuffers["H264"].Output != 4 ||
+			caps.DecodeBuffers["H264"] != (QueueBuffers{}) {
+			t.Fatalf("queue policy does not follow usable wrappers: %+v", caps)
 		}
 	}
 	if contents, err := os.ReadFile(calls); err != nil || string(contents) != "called\ncalled\n" {

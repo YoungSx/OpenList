@@ -87,6 +87,7 @@ func Build(source string, probe SourceProbe, profile Profile, segDur int, startT
 	args = append(args, "-protocol_whitelist", ProtocolWhitelistFor(source))
 	if decoder != "" {
 		args = append(args, "-c:v", decoder)
+		args = append(args, v4l2.BufferOptions(decoder, false)...)
 	}
 	args = append(args, "-i", source)
 
@@ -106,11 +107,14 @@ func Build(source string, probe SourceProbe, profile Profile, segDur int, startT
 		return nil, fmt.Errorf("official FFmpeg's V4L2 encoder does not map peak/buffer limits; use warn or an encoder with native rate-limit support")
 	}
 	args = append(args, "-c:v", vcodec)
+	args = append(args, v4l2.BufferOptions(vcodec, true)...)
 	switch {
 	case strings.HasSuffix(vcodec, "_v4l2m2m"):
 		// V4L2 M2M 编码器只收设备支持的原始格式，NV12 最通用，也正是硬解输出的格式。
 		// V4L2 negotiates the profile with the driver.
 		args = append(args, "-pix_fmt", "nv12")
+		// Encoded packets retain scarce device buffers; flush interleave gaps.
+		args = append(args, "-max_interleave_delta", "1")
 	case strings.Contains(vcodec, "264"):
 		// Keep software H.264 output compatible with browser decoders.
 		args = append(args, "-profile:v", "high", "-level:v", "4.0", "-pix_fmt", "yuv420p")

@@ -20,10 +20,18 @@ type Size struct {
 	Width, Height uint32
 }
 
-// Caps 本机 V4L2 M2M 设备支持的压缩格式，键为 V4L2 FourCC，例如 "H264"
+// QueueBuffers uses standard FFmpeg queue counts; zero preserves its default.
+type QueueBuffers struct {
+	Capture, Output int
+}
+
+// Caps holds formats and upstream FFmpeg queue requirements for the selected devices.
 type Caps struct {
 	Decode map[string]Size // 解码设备 OUTPUT 队列接受的格式
 	Encode map[string]Size // 编码设备 CAPTURE 队列产出的格式
+	// Per-format queue sizes required by the detected driver's FFmpeg path.
+	DecodeBuffers map[string]QueueBuffers
+	EncodeBuffers map[string]QueueBuffers
 }
 
 // decoders ffprobe 的 codec_name → V4L2 FourCC 与 FFmpeg 解码器
@@ -138,14 +146,22 @@ func (c Caps) String() string {
 
 // add 并入一个设备的能力；多个设备支持同一格式时取更宽松的尺寸上限
 func (c *Caps) add(d Caps) {
+	if c.DecodeBuffers == nil {
+		c.DecodeBuffers = map[string]QueueBuffers{}
+	}
+	if c.EncodeBuffers == nil {
+		c.EncodeBuffers = map[string]QueueBuffers{}
+	}
 	for f, s := range d.Decode {
 		if prev, ok := c.Decode[f]; !ok || wider(s, prev) {
 			c.Decode[f] = s
+			c.DecodeBuffers[f] = d.DecodeBuffers[f]
 		}
 	}
 	for f, s := range d.Encode {
 		if prev, ok := c.Encode[f]; !ok || wider(s, prev) {
 			c.Encode[f] = s
+			c.EncodeBuffers[f] = d.EncodeBuffers[f]
 		}
 	}
 }

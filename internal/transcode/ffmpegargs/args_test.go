@@ -14,6 +14,42 @@ func value(args []string, name string) string {
 	return ""
 }
 
+func TestMesonQueueOptionsHaveCorrectInputAndOutputScope(t *testing.T) {
+	caps := v4l2m2m.Caps{
+		Decode:        map[string]v4l2m2m.Size{"H264": {Width: 1920, Height: 1080}},
+		Encode:        map[string]v4l2m2m.Size{"H264": {Width: 1920, Height: 1088}},
+		DecodeBuffers: map[string]v4l2m2m.QueueBuffers{"H264": {Capture: 24, Output: 2}},
+		EncodeBuffers: map[string]v4l2m2m.QueueBuffers{"H264": {Output: 4}},
+	}
+	probe := SourceProbe{VideoCodec: "h264", PixFmt: "yuv420p", Width: 1920, Height: 1080}
+	profile := Profile{VideoCodec: "h264", HWAccel: "v4l2m2m"}
+	for _, known := range []bool{true, false} {
+		if !known {
+			caps.DecodeBuffers, caps.EncodeBuffers = nil, nil
+		}
+		args, err := Build("input.mp4", probe, profile, 2, 0, 60, 0, "s-%d.ts", "index.m3u8", caps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := slices.Index(args, "-i")
+		if value(args[input:], "-max_interleave_delta") != "1" ||
+			slices.Contains(args[:input], "-max_interleave_delta") {
+			t.Fatalf("hardware packets can remain held by the muxer: %v", args)
+		}
+		if known {
+			if value(args[:input], "-num_capture_buffers") != "24" ||
+				value(args[input:], "-num_output_buffers") != "4" ||
+				value(args[:input], "-num_output_buffers") != "2" ||
+				slices.Contains(args[input:], "-num_capture_buffers") {
+				t.Fatalf("queue options have wrong scope: %v", args)
+			}
+		} else if slices.Contains(args, "-num_capture_buffers") ||
+			slices.Contains(args, "-num_output_buffers") {
+			t.Fatalf("unidentified driver received Meson queue sizes: %v", args)
+		}
+	}
+}
+
 func TestHLSCopyAudioUsesBrowserCompatibleEncoding(t *testing.T) {
 	args, err := Build("https://media/movie.mkv", SourceProbe{AudioCodec: "dts"},
 		Profile{VideoCodec: "h264", AudioCodec: "copy"}, 0, 0, 0, 0, "/tmp/seg-%d.ts", "/tmp/list.m3u8", v4l2m2m.Caps{})
@@ -26,6 +62,9 @@ func TestHLSCopyAudioUsesBrowserCompatibleEncoding(t *testing.T) {
 	if value(args, "-hls_time") != "6" || value(args, "-hls_flags") != "independent_segments+temp_file" ||
 		!slices.Contains(args, "-force_key_frames") || value(args, "-protocol_whitelist") != "http,https,tcp,tls" {
 		t.Fatalf("HLS keyframe, publication or input safety settings lost: %v", args)
+	}
+	if slices.Contains(args, "-max_interleave_delta") {
+		t.Fatalf("software encoder received hardware packet policy: %v", args)
 	}
 }
 

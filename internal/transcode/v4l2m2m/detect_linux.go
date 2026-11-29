@@ -3,6 +3,7 @@
 package v4l2m2m
 
 import (
+	"bytes"
 	"encoding/binary"
 	"path/filepath"
 	"unsafe"
@@ -117,7 +118,25 @@ func (platform) scan(path string) (Caps, error) {
 			caps.Encode[fourcc(f)] = limit
 		}
 	}
+	caps.setQueueBuffers(string(bytes.TrimRight(vc.Driver[:], "\x00")))
 	return caps, nil
+}
+
+// Meson8b's upstream FFmpeg drain requires spare decoder frames; keeping the
+// encoder's upload queue small also bounds retained frames and memory.
+func (c *Caps) setQueueBuffers(driver string) {
+	if driver == "meson-vdec" {
+		c.DecodeBuffers = map[string]QueueBuffers{}
+		for format := range c.Decode {
+			c.DecodeBuffers[format] = QueueBuffers{Capture: 24, Output: 2}
+		}
+	}
+	if driver == "meson-venc" {
+		c.EncodeBuffers = map[string]QueueBuffers{}
+		for format := range c.Encode {
+			c.EncodeBuffers[format] = QueueBuffers{Output: 4}
+		}
+	}
 }
 
 func ioctl(fd int, req uintptr, arg unsafe.Pointer) error {

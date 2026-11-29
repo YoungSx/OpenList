@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,18 +28,50 @@ func DetectForFFmpeg(executable string) Caps {
 		return caps
 	}
 	codecs := executableCodecs(executable)
-	usable := Caps{Decode: map[string]Size{}, Encode: map[string]Size{}}
+	usable := Caps{Decode: map[string]Size{}, Encode: map[string]Size{},
+		DecodeBuffers: map[string]QueueBuffers{}, EncodeBuffers: map[string]QueueBuffers{}}
 	for _, decoder := range decoders {
 		if limit, ok := caps.Decode[decoder.fourcc]; ok && codecs.decode[decoder.name] {
 			usable.Decode[decoder.fourcc] = limit
+			usable.DecodeBuffers[decoder.fourcc] = caps.DecodeBuffers[decoder.fourcc]
 		}
 	}
 	for fourcc, name := range map[string]string{"H264": "h264_v4l2m2m", "HEVC": "hevc_v4l2m2m"} {
 		if limit, ok := caps.Encode[fourcc]; ok && codecs.encode[name] {
 			usable.Encode[fourcc] = limit
+			usable.EncodeBuffers[fourcc] = caps.EncodeBuffers[fourcc]
 		}
 	}
 	return usable
+}
+
+// BufferOptions returns standard queue options only for a detected driver
+// with a validated requirement. Other devices keep upstream FFmpeg defaults.
+func (c Caps) BufferOptions(wrapper string, encode bool) []string {
+	var buffers QueueBuffers
+	if encode {
+		for format, name := range map[string]string{"H264": "h264_v4l2m2m", "HEVC": "hevc_v4l2m2m"} {
+			if wrapper == name {
+				buffers = c.EncodeBuffers[format]
+				break
+			}
+		}
+	} else {
+		for _, decoder := range decoders {
+			if wrapper == decoder.name {
+				buffers = c.DecodeBuffers[decoder.fourcc]
+				break
+			}
+		}
+	}
+	var options []string
+	if buffers.Capture > 0 {
+		options = append(options, "-num_capture_buffers", strconv.Itoa(buffers.Capture))
+	}
+	if buffers.Output > 0 {
+		options = append(options, "-num_output_buffers", strconv.Itoa(buffers.Output))
+	}
+	return options
 }
 
 func executableCodecs(executable string) ffmpegCodecs {

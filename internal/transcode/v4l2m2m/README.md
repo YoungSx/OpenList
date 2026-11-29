@@ -35,6 +35,24 @@ including unknown-duration/whole-file paths. Seek cancels and waits for the old
 process before the next begins; prefetch follows current-chunk completion.
 Separate managers/workers must not share an exclusive hardware engine.
 
+Detected Meson decoder/encoder drivers now carry standard FFmpeg queue options:
+decoder CAPTURE24/OUTPUT2 before `-i`, encoder OUTPUT4 afterwards. Other drivers
+retain defaults. The small decoder input queue bounds compressed-buffer CMA;
+the spare capture frames avoid the previously observed upstream drain boundary.
+This changes neither FFmpeg nor its software `scale` filter. Three bounded
+60-frame H.264/AAC/HLS commands passed independent content/timeline checks.
+Hardware encoders also use standard `-max_interleave_delta 1`: encoded packets
+can retain V4L2 capture buffers while the muxer waits for another stream. The
+default10-second interleave budget stalled a full HEVC run at188 decoded/183
+encoded frames; a fixed12-second comparison with the explicit flush limit
+completed360 output frames and passed host Y/U/V and audio/video checks.
+A 60-second command completed1800/1800 in73.657s; independent host decoding,
+all-frame Y/U/V quality and the AAC/HLS timeline passed. The minimum Y/U/V PSNR
+was35.11/43.01/36.92dB, but speed was0.815x and1.3x is unmet. The requested4Mbps
+video target saturated; actual muxed bitrate was11.05Mbps. This is bounded H.264
+acceptance, not full codec/stability parity or a general waveform-quality result.
+These working-tree changes have not replaced the production application image.
+
 ## HLS and rate policy
 
 Local and standalone workers share arguments and source/profile types. They keep
