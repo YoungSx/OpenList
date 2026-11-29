@@ -53,6 +53,13 @@ video target saturated; actual muxed bitrate was11.05Mbps. This is bounded H.264
 acceptance, not full codec/stability parity or a general waveform-quality result.
 These working-tree changes have not replaced the production application image.
 
+The final queue/interleave arguments were also checked with fixed60-second
+H.264 and HEVC inputs, each1080p30 with stereo48kHz AAC. Both produced1800 frames
+and30 HLS segments, passed independent host per-frame Y/U/V above30dB, continuous
+audio/video timing and the fixed997Hz audio fixture. Total container wall time
+was79.631/73.753s, so neither reached1.3x. These are bounded command checks, not
+browser lifecycle or sustained stability acceptance. FFmpeg remains unmodified.
+
 ## HLS and rate policy
 
 Local and standalone workers share arguments and source/profile types. They keep
