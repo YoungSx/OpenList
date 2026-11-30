@@ -49,8 +49,18 @@ def check_media(directory, manifest, payloads):
     assert len(video) == 282
     assert all(abs(current - previous - .04) < .0005
                for previous, current in zip(video, video[1:]))
-    # Independently encoded AAC chunks include their own priming and padding.
     assert abs(audio_samples / 48000 - 11.28) < .15
+    # Probe each TS directly so the playlist demuxer cannot adjust a seam.
+    audio_dts = []
+    for name in names:
+        packets = json.loads(output("ffprobe", "-v", "error", "-select_streams", "a:0",
+                                    "-show_packets", "-show_entries", "packet=dts",
+                                    "-of", "json", directory / name))["packets"]
+        assert packets, name
+        audio_dts.extend(int(packet["dts"]) for packet in packets)
+    # Audio uses a 90 kHz TS clock and 1024 samples per 48 kHz AAC packet.
+    assert all(0 < current - previous <= 1920
+               for previous, current in zip(audio_dts, audio_dts[1:]))
 
 
 def check_browser(base, token, chromium):

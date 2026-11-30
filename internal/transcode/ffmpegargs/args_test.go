@@ -85,6 +85,30 @@ func TestIndependentChunksKeepTheSameMuxClock(t *testing.T) {
 	}
 }
 
+func TestAACPrimingFilterOnlyAppliesAfterTheFirstChunk(t *testing.T) {
+	for _, tc := range []struct {
+		start, duration float64
+		codec           string
+		drop            bool
+	}{
+		{0, 4, "aac", false},
+		{4, 0, "aac", false},
+		{4, 4, "aac", true},
+		{4, 4, "copy", true},
+		{4, 4, "mp3", false},
+	} {
+		args, err := Build("input.mp4", SourceProbe{AudioCodec: "aac"}, Profile{AudioCodec: tc.codec},
+			2, tc.start, tc.duration, int(tc.start/2), "seg-%d.ts", "index.m3u8", v4l2m2m.Caps{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		filter := value(args, "-bsf:a")
+		if (filter != "") != tc.drop || tc.drop && filter != `noise=amount=0:drop=lt(dts\,0)` {
+			t.Fatalf("unexpected audio filter for %+v: %v", tc, args)
+		}
+	}
+}
+
 func TestHardwareSeekUsesCorrectOutputTimeline(t *testing.T) {
 	caps := v4l2m2m.Caps{Decode: map[string]v4l2m2m.Size{"H264": {Width: 1920, Height: 1080}}, Encode: map[string]v4l2m2m.Size{"H264": {Width: 1920, Height: 1080}}}
 	args, err := Build("/media/movie.mp4", SourceProbe{VideoCodec: "h264", AudioCodec: "aac", PixFmt: "yuv420p", Width: 1920, Height: 1080},

@@ -174,6 +174,11 @@ func Build(source string, probe SourceProbe, profile Profile, segDur int, startT
 	if copyTS && probe.AudioCodec != "" {
 		args = append(args, "-af", "asetpts=PTS-STARTPTS")
 	}
+	if ac == "aac" && startTime > 0.001 && duration > 0.001 {
+		// AAC priming precedes the rebased chunk clock. Keep it at the
+		// start of the stream and drop it at independent chunk boundaries.
+		args = append(args, "-bsf:a", `noise=amount=0:drop=lt(dts\,0)`)
+	}
 	// 只输出音视频。源里有字幕时默认映射会带上一路字幕：播放端用不到，muxer
 	// 还要为交错攒约 10 秒的包等字幕，首切片明显变慢；V4L2 M2M 编码器的输出包
 	// 引用设备缓冲，被攒住时转码直接卡死。
