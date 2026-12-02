@@ -26,6 +26,7 @@ import (
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/setting"
+	"github.com/OpenListTeam/OpenList/v4/internal/transcode/v4l2m2m"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 )
 
@@ -85,7 +86,7 @@ type ChunkSession struct {
 	Prefetch      bool    // 是否启用预读
 
 	// HW 为 true 时该会话选择 V4L2 M2M（设备不可用时可能回退软件）。为兼容独占设备，
-	// FFmpeg 通过 ChunkManager.deviceSlot 串行，且
+	// FFmpeg 通过 V4L2 设备配额串行，且
 	// 预读只能是"上一段转完立即启动下一段"。
 	HW         bool
 	FFmpegPath string
@@ -117,37 +118,23 @@ type ChunkManager struct {
 	mu       sync.Mutex
 	sessions map[string]*ChunkSession // key = jobID + ":" + profile
 
-	// 独占编解码设备由整个 FFmpeg 生命周期持有；整段和分块路径
-	// 共用此许可，排队中的请求可随 context 取消。
-	deviceSlot chan struct{}
-
 	stopCh chan struct{}
 }
 
 // NewChunkManager 创建实例
 func NewChunkManager(mgr *Manager) *ChunkManager {
 	return &ChunkManager{
-		mgr:        mgr,
-		sessions:   make(map[string]*ChunkSession),
-		deviceSlot: make(chan struct{}, 1),
-		stopCh:     make(chan struct{}),
+		mgr:      mgr,
+		sessions: make(map[string]*ChunkSession),
+		stopCh:   make(chan struct{}),
 	}
 }
 
 func (cm *ChunkManager) acquireDevice(ctx context.Context) bool {
-	select {
-	case cm.deviceSlot <- struct{}{}:
-		if ctx.Err() == nil {
-			return true
-		}
-		<-cm.deviceSlot
-		return false
-	case <-ctx.Done():
-		return false
-	}
+	return v4l2m2m.LocalDeviceSlot.Acquire(ctx, 1) == nil
 }
 
-func (cm *ChunkManager) releaseDevice() { <-cm.deviceSlot }
+func (cm *ChunkManager) releaseDevice() { v4l2m2m.LocalDeviceSlot.Release(1) }
 
 func sessionKey(jobID, profile string) string { return jobID + ":" + profile }
 

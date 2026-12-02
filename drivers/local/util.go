@@ -3,7 +3,6 @@ package local
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,7 +11,6 @@ import (
 	"runtime"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -23,7 +21,6 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/disintegration/imaging"
 	log "github.com/sirupsen/logrus"
-	ffmpeg "github.com/u2takey/ffmpeg-go"
 )
 
 const thumbPrefix = "openlist_thumb_"
@@ -45,59 +42,6 @@ func isSymlinkDir(f fs.FileInfo, path string) bool {
 		return stat.IsDir()
 	}
 	return false
-}
-
-// Get the snapshot of the video
-func (d *Local) GetSnapshot(videoPath string) (imgData *bytes.Buffer, err error) {
-	// Run ffprobe to get the video duration
-	jsonOutput, err := ffmpeg.Probe(videoPath)
-	if err != nil {
-		return nil, err
-	}
-	// get format.duration from the json string
-	type probeFormat struct {
-		Duration string `json:"duration"`
-	}
-	type probeData struct {
-		Format probeFormat `json:"format"`
-	}
-	var probe probeData
-	err = json.Unmarshal([]byte(jsonOutput), &probe)
-	if err != nil {
-		return nil, err
-	}
-	totalDuration, err := strconv.ParseFloat(probe.Format.Duration, 64)
-	if err != nil {
-		return nil, err
-	}
-
-	var ss string
-	if d.videoThumbPosIsPercentage {
-		ss = fmt.Sprintf("%f", totalDuration*d.videoThumbPos)
-	} else {
-		// If the value is greater than the total duration, use the total duration
-		if d.videoThumbPos > totalDuration {
-			ss = fmt.Sprintf("%f", totalDuration)
-		} else {
-			ss = fmt.Sprintf("%f", d.videoThumbPos)
-		}
-	}
-
-	// Run ffmpeg to get the snapshot
-	srcBuf := bytes.NewBuffer(nil)
-	// If the remaining time from the seek point to the end of the video is less
-	// than the duration of a single frame, ffmpeg cannot extract any frames
-	// within the specified range and will exit with an error.
-	// The "noaccurate_seek" option prevents this error and would also speed up
-	// the seek process.
-	stream := ffmpeg.Input(videoPath, ffmpeg.KwArgs{"ss": ss, "noaccurate_seek": ""}).
-		Output("pipe:", ffmpeg.KwArgs{"vframes": 1, "format": "image2", "vcodec": "mjpeg"}).
-		GlobalArgs("-loglevel", "error").Silent(true).
-		WithOutput(srcBuf, os.Stdout)
-	if err = stream.Run(); err != nil {
-		return nil, err
-	}
-	return srcBuf, nil
 }
 
 func readDir(dirname string) ([]fs.FileInfo, error) {
@@ -153,24 +97,37 @@ func (d *Local) getThumb(ctx context.Context, file model.Obj) (*bytes.Buffer, *s
 			return nil, &thumbPath, nil
 		}
 	}
-	var srcBuf *bytes.Buffer
-	typeName := utils.GetFileType(file.GetName())
-	if typeName == conf.VIDEO {
-		videoBuf, err := d.GetSnapshot(fullPath)
-		if err != nil {
+	var buf *bytes.Buffer
+	var err error
+	if utils.GetFileType(file.GetName()) == conf.VIDEO {
+		buf, err = d.videoThumbnail(ctx, fullPath)
+	} else {
+		buf, err = d.imageThumbnail(ctx, file)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if d.ThumbCacheFolder != "" {
+		if err := os.WriteFile(d.thumbCachePath(fullPath), buf.Bytes(), 0o666); err != nil {
 			return nil, nil, err
 		}
-		srcBuf = videoBuf
-	} else if d.supportsPDFThumbnail(file.GetName()) {
+	}
+	return buf, nil, nil
+}
+
+func (d *Local) imageThumbnail(ctx context.Context, file model.Obj) (*bytes.Buffer, error) {
+	fullPath := file.GetPath()
+	var srcBuf *bytes.Buffer
+	if d.supportsPDFThumbnail(file.GetName()) {
 		pdfBuf, err := renderPDFThumbnail(ctx, fullPath)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		srcBuf = pdfBuf
 	} else {
 		imgData, err := os.ReadFile(fullPath)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		imgBuf := bytes.NewBuffer(imgData)
 		srcBuf = imgBuf
@@ -178,21 +135,14 @@ func (d *Local) getThumb(ctx context.Context, file model.Obj) (*bytes.Buffer, *s
 
 	image, err := imaging.Decode(srcBuf, imaging.AutoOrientation(true))
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	thumbImg := imaging.Resize(image, 144, 0, imaging.Lanczos)
 	var buf bytes.Buffer
-	err = imaging.Encode(&buf, thumbImg, imaging.PNG)
-	if err != nil {
-		return nil, nil, err
+	if err := imaging.Encode(&buf, thumbImg, imaging.PNG); err != nil {
+		return nil, err
 	}
-	if d.ThumbCacheFolder != "" {
-		err = os.WriteFile(d.thumbCachePath(fullPath), buf.Bytes(), 0o666)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-	return &buf, nil, nil
+	return &buf, nil
 }
 
 type DirectoryMap struct {
