@@ -227,8 +227,10 @@ func SharingDown(c *gin.Context) {
 			Type:   c.Query("type"),
 		})
 		if err != nil {
-			log.Errorf("failed get sharing link: %+v", err)
-			common.ErrorPage(c, errors.New("failed get sharing link"), 500)
+			if !thumbnailCapacityError(c, err) {
+				log.Errorf("failed get sharing link: %+v", err)
+				common.ErrorPage(c, errors.New("failed get sharing link"), 500)
+			}
 			return
 		}
 		proxy(c, link, obj, storage.GetStorage().ProxyRange)
@@ -240,8 +242,10 @@ func SharingDown(c *gin.Context) {
 			Redirect: true,
 		})
 		if err != nil {
-			log.Errorf("failed get sharing link: %+v", err)
-			common.ErrorPage(c, errors.New("failed get sharing link"), 500)
+			if !thumbnailCapacityError(c, err) {
+				log.Errorf("failed get sharing link: %+v", err)
+				common.ErrorPage(c, errors.New("failed get sharing link"), 500)
+			}
 			return
 		}
 		redirect(c, link)

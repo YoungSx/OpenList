@@ -9,16 +9,58 @@ import (
 	"math"
 	"os/exec"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/setting"
 	"github.com/OpenListTeam/OpenList/v4/internal/transcode/v4l2m2m"
+	log "github.com/sirupsen/logrus"
+	"golang.org/x/sync/semaphore"
+	"golang.org/x/time/rate"
 )
 
-var detectThumbnailV4L2 = v4l2m2m.DetectForFFmpeg
+const videoThumbnailQueueTimeout = time.Minute
+
+var (
+	detectThumbnailV4L2      = v4l2m2m.DetectForFFmpegContext
+	videoThumbnailSlot       = semaphore.NewWeighted(1)
+	thumbnailUnsupported     = thumbnailEvent{sample: rate.Sometimes{First: 1, Interval: time.Minute}}
+	thumbnailHardwareFailure = thumbnailEvent{sample: rate.Sometimes{First: 1, Interval: time.Minute}}
+)
+
+type thumbnailEvent struct {
+	count  atomic.Uint64
+	sample rate.Sometimes
+}
+
+func (e *thumbnailEvent) record(reason string, fallback bool) {
+	count := e.count.Add(1)
+	e.sample.Do(func() {
+		log.WithFields(log.Fields{"reason": reason, "total": count, "software_fallback_allowed": fallback}).
+			Warn("video thumbnail hardware decoding unavailable")
+	})
+}
+
+type thumbnailVideoStream struct {
+	Codec  string `json:"codec_name"`
+	PixFmt string `json:"pix_fmt"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+}
 
 func (d *Local) videoThumbnail(ctx context.Context, path string) (*bytes.Buffer, error) {
+	queue, cancelQueue := context.WithTimeout(ctx, videoThumbnailQueueTimeout)
+	err := videoThumbnailSlot.Acquire(queue, 1)
+	cancelQueue()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: video thumbnail queue is busy", errs.TemporaryCapacity)
+	}
+	defer videoThumbnailSlot.Release(1)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	ffprobe := setting.GetStr(conf.TranscodeFFprobePath, "ffprobe")
@@ -36,12 +78,7 @@ func (d *Local) videoThumbnail(ctx context.Context, path string) (*bytes.Buffer,
 		Format struct {
 			Duration string `json:"duration"`
 		} `json:"format"`
-		Streams []struct {
-			Codec  string `json:"codec_name"`
-			PixFmt string `json:"pix_fmt"`
-			Width  int    `json:"width"`
-			Height int    `json:"height"`
-		} `json:"streams"`
+		Streams []thumbnailVideoStream `json:"streams"`
 	}
 	if err := json.Unmarshal(output, &probe); err != nil {
 		return nil, fmt.Errorf("read video thumbnail probe: %w", err)
@@ -58,26 +95,76 @@ func (d *Local) videoThumbnail(ctx context.Context, path string) (*bytes.Buffer,
 		position = d.videoThumbPos * duration
 	}
 	seek := strconv.FormatFloat(position, 'f', 6, 64)
-	if (d.VideoThumbHWAccel == "" || d.VideoThumbHWAccel == "auto") && ctx.Err() == nil &&
-		v4l2m2m.LocalDeviceSlot.TryAcquire(1) {
-		stream := probe.Streams[0]
-		caps := detectThumbnailV4L2(ffmpeg)
-		decoder := caps.Decoder(stream.Codec, stream.PixFmt, stream.Width, stream.Height)
-		var thumb *bytes.Buffer
-		if decoder != "" {
-			hwCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			thumb, _ = renderVideoThumbnail(hwCtx, ffmpeg, path, seek, decoder, caps.BufferOptions(decoder, false))
-			cancel()
+	if d.VideoThumbHWAccel != "none" {
+		thumb, err := d.hardwareVideoThumbnail(ctx, ffmpeg, path, seek, probe.Streams[0])
+		if err != nil || thumb != nil {
+			return thumb, err
 		}
-		v4l2m2m.LocalDeviceSlot.Release(1)
-		if thumb != nil {
+	}
+	return renderVideoThumbnail(ctx, ffmpeg, path, seek, "", nil)
+}
+
+// TryAcquire leaves the hardware slot available to HLS callers already queued on it.
+func waitForThumbnailHardware(ctx context.Context) error {
+	if ctx.Err() == nil && v4l2m2m.LocalDeviceSlot.TryAcquire(1) {
+		return nil
+	}
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+			if ctx.Err() == nil && v4l2m2m.LocalDeviceSlot.TryAcquire(1) {
+				return nil
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+// A nil result with no error lets auto mode attempt software decoding.
+func (d *Local) hardwareVideoThumbnail(ctx context.Context, executable, path, seek string, stream thumbnailVideoStream) (*bytes.Buffer, error) {
+	wait, cancelWait := context.WithTimeout(ctx, 3*time.Second)
+	err := waitForThumbnailHardware(wait)
+	cancelWait()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: video thumbnail hardware is busy", errs.TemporaryCapacity)
+	}
+	defer v4l2m2m.LocalDeviceSlot.Release(1)
+
+	hwCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	caps := detectThumbnailV4L2(hwCtx, executable)
+	decoder := caps.Decoder(stream.Codec, stream.PixFmt, stream.Width, stream.Height)
+	var thumb *bytes.Buffer
+	if decoder != "" {
+		thumb, err = renderVideoThumbnail(hwCtx, executable, path, seek, decoder, caps.BufferOptions(decoder, false))
+		if err == nil {
 			return thumb, nil
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	return renderVideoThumbnail(ctx, ffmpeg, path, seek, "", nil)
+
+	fallback := d.VideoThumbHWAccel != "hardware_only"
+	if decoder == "" && hwCtx.Err() == nil {
+		thumbnailUnsupported.record("unsupported", fallback)
+		err = fmt.Errorf("%w: no hardware decoder for the video thumbnail", errs.NotSupport)
+	} else {
+		thumbnailHardwareFailure.record("decode_failed", fallback)
+		if err == nil {
+			err = hwCtx.Err()
+		}
+	}
+	if fallback {
+		return nil, nil
+	}
+	return nil, err
 }
 
 func renderVideoThumbnail(ctx context.Context, executable, path, seek, decoder string, bufferOptions []string) (*bytes.Buffer, error) {

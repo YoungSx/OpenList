@@ -283,8 +283,16 @@ func Link(ctx context.Context, storage driver.Driver, path string, args model.Li
 		}
 		return ol, nil
 	}
+	waitCtx := context.Background()
+	isThumb := args.Type == "thumb"
+	if isThumb {
+		waitCtx = ctx
+	}
 	for {
-		ol, err, _ := linkG.Do(key+"/"+typeKey, fn)
+		ol, err, shared := linkG.DoContext(waitCtx, key+"/"+typeKey, fn)
+		if isThumb && shared && errors.Is(err, context.Canceled) && ctx.Err() == nil {
+			continue
+		}
 		if err != nil {
 			return nil, nil, err
 		}

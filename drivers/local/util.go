@@ -85,34 +85,54 @@ func (d *Local) supportsPDFThumbnail(name string) bool {
 	return d.PDFThumbnail && pdfThumbnailSupported() && strings.EqualFold(filepath.Ext(name), ".pdf")
 }
 
-func (d *Local) getThumb(ctx context.Context, file model.Obj) (*bytes.Buffer, *string, error) {
+func (d *Local) cachedThumb(file model.Obj) *string {
 	fullPath := file.GetPath()
 	if d.ThumbCacheFolder != "" {
 		// skip if the file is a thumbnail
 		if strings.HasPrefix(file.GetName(), thumbPrefix) {
-			return nil, &fullPath, nil
+			return &fullPath
 		}
 		thumbPath := d.thumbCachePath(fullPath)
 		if utils.Exists(thumbPath) {
-			return nil, &thumbPath, nil
+			return &thumbPath
 		}
+	}
+	return nil
+}
+
+func (d *Local) getThumb(ctx context.Context, file model.Obj) (*bytes.Buffer, *string, error) {
+	if path := d.cachedThumb(file); path != nil {
+		return nil, path, nil
 	}
 	var buf *bytes.Buffer
 	var err error
 	if utils.GetFileType(file.GetName()) == conf.VIDEO {
-		buf, err = d.videoThumbnail(ctx, fullPath)
+		buf, err = d.videoThumbnail(ctx, file.GetPath())
 	} else {
 		buf, err = d.imageThumbnail(ctx, file)
 	}
 	if err != nil {
 		return nil, nil, err
 	}
-	if d.ThumbCacheFolder != "" {
-		if err := os.WriteFile(d.thumbCachePath(fullPath), buf.Bytes(), 0o666); err != nil {
+	if path := d.thumbCachePath(file.GetPath()); path != "" {
+		if err := writeThumbCache(path, buf.Bytes()); err != nil {
 			return nil, nil, err
 		}
 	}
 	return buf, nil, nil
+}
+
+func writeThumbCache(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".openlist-thumb-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(data)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func (d *Local) imageThumbnail(ctx context.Context, file model.Obj) (*bytes.Buffer, error) {

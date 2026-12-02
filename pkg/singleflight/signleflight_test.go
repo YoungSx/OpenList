@@ -6,6 +6,7 @@ package singleflight // import "golang.org/x/sync/singleflight"
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -20,6 +21,38 @@ import (
 )
 
 type errValue struct{}
+
+func TestDoContextCanceledDuplicate(t *testing.T) {
+	var group Group[int]
+	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(finished)
+		group.Do("key", func() (int, error) {
+			close(started)
+			<-release
+			return 42, nil
+		})
+	}()
+	t.Cleanup(func() {
+		close(release)
+		<-finished
+	})
+	<-started
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	_, err, shared := group.DoContext(ctx, "key", func() (int, error) {
+		t.Error("duplicate started new work")
+		return 0, nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || !shared {
+		t.Fatalf("duplicate = %v, shared=%t", err, shared)
+	}
+	select {
+	case <-finished:
+		t.Fatal("canceling a duplicate interrupted the leader")
+	default:
+	}
+}
 
 func (err *errValue) Error() string {
 	return "error value"

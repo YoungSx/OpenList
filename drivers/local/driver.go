@@ -96,6 +96,11 @@ func (d *Local) Init(ctx context.Context) error {
 	} else {
 		d.thumbTokenBucket = NewStaticTokenBucketWithMigration(d.thumbTokenBucket, d.thumbConcurrency)
 	}
+	switch d.VideoThumbHWAccel {
+	case "", "auto", "hardware_only", "none":
+	default:
+		return fmt.Errorf("invalid video_thumb_hwaccel: %q", d.VideoThumbHWAccel)
+	}
 	// Check the VideoThumbPos value
 	if d.VideoThumbPos == "" {
 		d.VideoThumbPos = "20%"
@@ -240,14 +245,31 @@ func (d *Local) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (
 	var MFile model.File
 	if args.Type == "thumb" && utils.Ext(file.GetName()) != "svg" {
 		var buf *bytes.Buffer
-		var thumbPath *string
-		err := d.thumbTokenBucket.Do(ctx, func() error {
-			var err error
-			buf, thumbPath, err = d.getThumb(ctx, file)
-			return err
-		})
-		if err != nil {
-			return nil, err
+		thumbPath := d.cachedThumb(file)
+		if thumbPath == nil {
+			wait := ctx
+			cancelWait := func() {}
+			if utils.GetFileType(file.GetName()) == conf.VIDEO {
+				wait, cancelWait = context.WithTimeout(ctx, videoThumbnailQueueTimeout)
+				defer cancelWait()
+			}
+			started := false
+			err := d.thumbTokenBucket.Do(wait, func() error {
+				if err := wait.Err(); err != nil {
+					return err
+				}
+				started = true
+				cancelWait()
+				var err error
+				buf, thumbPath, err = d.getThumb(ctx, file)
+				return err
+			})
+			if err != nil {
+				if !started && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+					return nil, fmt.Errorf("%w: thumbnail mount queue is busy", errs.TemporaryCapacity)
+				}
+				return nil, err
+			}
 		}
 		link.Header = http.Header{
 			"Content-Type": []string{"image/png"},

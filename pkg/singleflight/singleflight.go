@@ -8,6 +8,7 @@ package singleflight // import "golang.org/x/sync/singleflight"
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -54,16 +55,13 @@ func newPanicError(v any) error {
 
 // call is an in-flight or completed singleflight.Do call
 type call[T any] struct {
-	wg sync.WaitGroup
+	done chan struct{}
 
-	// These fields are written once before the WaitGroup is done
-	// and are only read after the WaitGroup is done.
+	// The result is published to waiting callers when done is closed.
 	val T
 	err error
 
-	// These fields are read and written with the singleflight
-	// mutex held before the WaitGroup is done, and are read but
-	// not written after the WaitGroup is done.
+	// These fields are written under the group mutex until done is closed.
 	dups  int
 	chans []chan<- Result[T]
 }
@@ -89,6 +87,14 @@ type Result[T any] struct {
 // original to complete and receives the same results.
 // The return value shared indicates whether v was given to multiple callers.
 func (g *Group[T]) Do(key string, fn func() (T, error)) (v T, err error, shared bool) {
+	return g.DoContext(context.Background(), key, fn)
+}
+
+// DoContext lets a waiting duplicate leave without interrupting the leader.
+func (g *Group[T]) DoContext(ctx context.Context, key string, fn func() (T, error)) (v T, err error, shared bool) {
+	if err := ctx.Err(); err != nil {
+		return v, err, false
+	}
 	g.mu.Lock()
 	if g.m == nil {
 		g.m = make(map[string]*call[T])
@@ -96,7 +102,14 @@ func (g *Group[T]) Do(key string, fn func() (T, error)) (v T, err error, shared 
 	if c, ok := g.m[key]; ok {
 		c.dups++
 		g.mu.Unlock()
-		c.wg.Wait()
+		select {
+		case <-ctx.Done():
+			return v, ctx.Err(), true
+		case <-c.done:
+			if err := ctx.Err(); err != nil {
+				return v, err, true
+			}
+		}
 
 		if e, ok := c.err.(*panicError); ok {
 			panic(e)
@@ -105,8 +118,7 @@ func (g *Group[T]) Do(key string, fn func() (T, error)) (v T, err error, shared 
 		}
 		return c.val, c.err, true
 	}
-	c := new(call[T])
-	c.wg.Add(1)
+	c := &call[T]{done: make(chan struct{})}
 	g.m[key] = c
 	g.mu.Unlock()
 
@@ -130,8 +142,7 @@ func (g *Group[T]) DoChan(key string, fn func() (T, error)) <-chan Result[T] {
 		g.mu.Unlock()
 		return ch
 	}
-	c := &call[T]{chans: []chan<- Result[T]{ch}}
-	c.wg.Add(1)
+	c := &call[T]{done: make(chan struct{}), chans: []chan<- Result[T]{ch}}
 	g.m[key] = c
 	g.mu.Unlock()
 
@@ -155,7 +166,7 @@ func (g *Group[T]) doCall(c *call[T], key string, fn func() (T, error)) {
 
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		c.wg.Done()
+		close(c.done)
 		if g.m[key] == c {
 			delete(g.m, key)
 		}

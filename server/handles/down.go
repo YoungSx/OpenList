@@ -2,6 +2,7 @@ package handles
 
 import (
 	"errors"
+	"net/http"
 	stdpath "path"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -36,7 +37,9 @@ func Down(c *gin.Context) {
 			Redirect: true,
 		})
 		if err != nil {
-			common.ErrorPage(c, err, 500)
+			if !thumbnailCapacityError(c, err) {
+				common.ErrorPage(c, err, 500)
+			}
 			return
 		}
 		redirect(c, link)
@@ -65,7 +68,9 @@ func Proxy(c *gin.Context) {
 			Type:   c.Query("type"),
 		})
 		if err != nil {
-			common.ErrorPage(c, err, 500)
+			if !thumbnailCapacityError(c, err) {
+				common.ErrorPage(c, err, 500)
+			}
 			return
 		}
 		proxy(c, link, file, storage.GetStorage().ProxyRange)
@@ -73,6 +78,16 @@ func Proxy(c *gin.Context) {
 		common.ErrorPage(c, errors.New("proxy not allowed"), 403)
 		return
 	}
+}
+
+func thumbnailCapacityError(c *gin.Context, err error) bool {
+	if c.Query("type") != "thumb" || !errors.Is(err, errs.TemporaryCapacity) {
+		return false
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("Retry-After", "3")
+	common.ErrorPage(c, err, http.StatusServiceUnavailable)
+	return true
 }
 
 func redirect(c *gin.Context, link *model.Link) {

@@ -23,11 +23,19 @@ var ffmpegCache struct {
 
 // DetectForFFmpeg intersects device formats with the configured executable's wrappers.
 func DetectForFFmpeg(executable string) Caps {
+	return DetectForFFmpegContext(context.Background(), executable)
+}
+
+// DetectForFFmpegContext bounds subprocess probing by the caller's lifetime.
+func DetectForFFmpegContext(ctx context.Context, executable string) Caps {
+	if ctx.Err() != nil {
+		return Caps{}
+	}
 	caps := Detect()
 	if caps.Empty() {
 		return caps
 	}
-	codecs := executableCodecs(executable)
+	codecs := executableCodecs(ctx, executable)
 	usable := Caps{Decode: map[string]Size{}, Encode: map[string]Size{},
 		DecodeBuffers: map[string]QueueBuffers{}, EncodeBuffers: map[string]QueueBuffers{}}
 	for _, decoder := range decoders {
@@ -74,7 +82,7 @@ func (c Caps) BufferOptions(wrapper string, encode bool) []string {
 	return options
 }
 
-func executableCodecs(executable string) ffmpegCodecs {
+func executableCodecs(ctx context.Context, executable string) ffmpegCodecs {
 	path, err := exec.LookPath(executable)
 	if err != nil {
 		return ffmpegCodecs{}
@@ -89,7 +97,7 @@ func executableCodecs(executable string) ffmpegCodecs {
 		info.Size() == ffmpegCache.info.Size() && info.ModTime().Equal(ffmpegCache.info.ModTime()) {
 		return ffmpegCache.codecs
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var output strings.Builder
 	for _, option := range []string{"-decoders", "-encoders"} {
