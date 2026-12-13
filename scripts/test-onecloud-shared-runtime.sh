@@ -18,7 +18,7 @@ docker run --rm --pull=never --platform linux/arm/v7 --read-only \
     --mount "type=bind,src=$sdk,dst=/opt/meson8b-gst-sdk,readonly" \
     --entrypoint /bin/sh "$image" -eu -c '
         python3 /opt/meson8b-vcodec/current/scripts/shared-transcode.py --help >/dev/null
-        test "$(openlist-meson8b-gst-stream --meson8b-direct-contract)" = "meson8b-gst-stream 2"
+        test "$(openlist-meson8b-gst-stream --meson8b-direct-contract)" = "meson8b-gst-stream 3"
         export GST_PLUGIN_SYSTEM_PATH= GST_PLUGIN_SYSTEM_PATH_1_0=
         export GST_PLUGIN_PATH=/opt/meson8b-gst-sdk/plugins
         export GST_PLUGIN_PATH_1_0=$GST_PLUGIN_PATH
