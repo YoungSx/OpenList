@@ -57,6 +57,7 @@ mkdir "$work/image"
 )
 cp "$work/OpenList/LICENSE" "$output/backend-LICENSE"
 cp "$work/OpenList-Frontend/LICENSE" "$output/frontend-LICENSE"
+cp "$work/OpenList/scripts/meson8b-gst-stream.sh" "$work/image/meson8b-gst-stream"
 
 docker pull --platform "$platform" "$base"
 base_container=$(docker create --platform "$platform" "$base")
@@ -68,7 +69,14 @@ docker build --platform "$platform" --tag "$image" --provenance=false \
     --label "org.openlist.frontend.revision=$frontend_sha" \
     -f - "$work/image" <<DOCKERFILE
 FROM $base
+USER root
+RUN apk add --no-cache python3 \\
+    && mkdir -p /var/cache/openlist-gstreamer \\
+    && chown 1001:1001 /var/cache/openlist-gstreamer
 COPY --chown=1001:1001 --chmod=755 openlist /opt/openlist/openlist
+COPY --chmod=755 meson8b-gst-stream /usr/local/bin/openlist-meson8b-gst-stream
+ENV OPENLIST_MESON8B_GST_LAUNCH=/usr/local/bin/openlist-meson8b-gst-stream
+USER 1001:1001
 DOCKERFILE
 
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}/{{.Variant}}' "$image")" = "$platform"
@@ -81,7 +89,10 @@ for binary in ffmpeg ffprobe; do
 done
 docker cp -L "$image_container:/opt/openlist/openlist" "$work/built/openlist"
 cmp "$work/image/openlist" "$work/built/openlist"
-(cd "$work/built" && sha256sum ffmpeg ffprobe openlist) >"$output/runtime-binaries.sha256"
+docker cp -L "$image_container:/usr/bin/python3" "$work/built/python3"
+docker cp -L "$image_container:/usr/local/bin/openlist-meson8b-gst-stream" "$work/built/meson8b-gst-stream"
+cmp "$work/image/meson8b-gst-stream" "$work/built/meson8b-gst-stream"
+(cd "$work/built" && sha256sum ffmpeg ffprobe openlist python3 meson8b-gst-stream) >"$output/runtime-binaries.sha256"
 docker save "$image" | gzip -n -1 >"$output/openlist-onecloud-armv7.tar.gz"
 
 {

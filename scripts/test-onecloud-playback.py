@@ -194,6 +194,12 @@ def check_playback(container, directory, chromium):
 
 
 def main(image, chromium):
+    # The shared producer uses only Python's standard library. The SDK stays an
+    # optional read-only mount and ordinary software playback needs no devices.
+    subprocess.run(["docker", "run", "--rm", "--pull=never", "--platform", "linux/arm/v7",
+                    "--entrypoint", "/usr/bin/python3", image, "-c",
+                    "import argparse,ctypes,fcntl,fractions,json,math,pathlib,runpy,"
+                    "shutil,signal,struct,subprocess,tempfile,time"], check=True, timeout=20)
     with TemporaryDirectory(prefix="openlist-playback-") as temp:
         directory = Path(temp)
         state, media = directory / "state", directory / "media"

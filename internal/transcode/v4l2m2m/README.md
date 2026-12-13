@@ -158,12 +158,72 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath \
   -tags=jsoniter,netgo,osusergo -o build/local/worker ./cmd/worker
 ```
 
-The production image recipe only copies the embedded-frontend backend into
+The image recipe installs Python3 for the shared producer and an isolated SDK
+launcher. It copies the embedded-frontend backend into
 `/opt/openlist/openlist` of official base
 `docker.io/openlistteam/openlist@sha256:a33e7616190fd95e575d9c3b5d3214027887b2a18886615eb9eebdd7830d75f8`
-with owner1001:1001 and mode755. It does not replace FFmpeg/ffprobe.
-For an ARMv7 Docker build, use that pinned FROM and
-`COPY --chown=1001:1001 --chmod=755 build/local/openlist /opt/openlist/openlist`.
+with owner1001:1001 and mode755. It does not replace FFmpeg/ffprobe, and the
+build compares both binaries with the original base. The SDK is an optional
+read-only mount; the image remains usable with ordinary FFmpeg without it.
 Set provenance/version labels for the actual new source; do not reuse an old
 acceptance tag. An existing image archive is the exact-rollback artifact,
 not a promise of bit-identical output from a new toolchain.
+
+## Optional Meson8b shared stream
+
+Shared input is enabled by default for complete local MP4 H.264/HEVC files
+with optional AAC, constant frame rate and a supported profile. The driver
+producer admits the whole stream before opening the consumer; the consumer is
+the image's unmodified FFmpeg, which copies video into the existing audio/HLS
+pipeline. Set `OPENLIST_MESON8B_SHARED=false` to disable this path. Seeking,
+partial chunks and unsupported input retain ordinary FFmpeg; the Meson decoder
+is excluded from that fallback while shared CAPTURE is active or unreadable.
+The producer also declines display transforms and low-rate SW_MIX before READY.
+For admitted complete files, producer EOS bounds both HLS and packet verification;
+the shared consumer removes the ordinary chunk's output-duration limit so it
+cannot truncate HLS while the verification output still counts the final frame.
+
+Use a matching, validated driver installation and the separately built
+`meson8b-gst-stream` protocol2 SDK. The SDK provides its own glibc loader and
+complete library closure, so it runs as a separate process in this musl image.
+The image launcher reads SDK plugins from `/opt/meson8b-gst-sdk` and writes only
+its registry to `/var/cache/openlist-gstreamer`. Keep SDK/helper mounts read-only;
+do not use a bundle launcher that writes its registry into the SDK directory.
+
+Select the actual nodes by their `/sys/class/video4linux/*/name` values:
+`meson-video-decoder` and `meson-video-encoder`. GE2D may move the encoder from
+`video1` to `video2`; the following paths are placeholders for discovered nodes.
+The process needs the nodes' numeric groups and readable Docker-default sysfs,
+including codec names and `/sys/module/meson_vdec/parameters`. No privileged
+mode or host root bind is required.
+
+```sh
+DECODER=/dev/video0
+ENCODER=/dev/video2
+DRIVER_SCRIPTS=/path/to/validated-driver/scripts
+GST_SDK=/path/to/validated-gstreamer-sdk
+OPENLIST_DATA=/path/to/openlist-data
+LIBRARY=/path/to/media
+IMAGE=openlist-onecloud:v0.0.0-ci.example
+
+# Run this host-only check before mapping any codec devices.
+bash scripts/test-onecloud-shared-runtime.sh "$IMAGE" "$DRIVER_SCRIPTS" "$GST_SDK"
+
+docker run --name openlist -p 5244:5244 \
+  --user 1001:1001 \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --device "$DECODER:$DECODER:rwm" --device "$ENCODER:$ENCODER:rwm" \
+  --group-add "$(stat -c %g "$DECODER")" --group-add "$(stat -c %g "$ENCODER")" \
+  --mount "type=bind,src=$DRIVER_SCRIPTS,dst=/opt/meson8b-vcodec/current/scripts,readonly" \
+  --mount "type=bind,src=$GST_SDK,dst=/opt/meson8b-gst-sdk,readonly" \
+  --mount "type=bind,src=$OPENLIST_DATA,dst=/opt/openlist/data" \
+  --mount "type=bind,src=$LIBRARY,dst=/media,readonly" \
+  "$IMAGE"
+```
+
+The writable data directory must belong to uid1001. Only one manager/worker
+may own these codec engines. Host runtime checks prove Python imports, the
+protocol2 contract and plugin loading through the isolated loader. They do
+not prove hardware content, throughput, CMA margin, API/player integration or
+production stability. The shared image has not passed WanOS deployment
+acceptance; the full 1800-frame/1.3x benchmark remains outstanding.
