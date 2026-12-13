@@ -148,7 +148,7 @@ func TestSharedConsumerKeepsAudioHLSAndDropsRawVideoWork(t *testing.T) {
 		optionValue(consumer, "-hash") != "adler32" || optionValue(consumer, "-format_version") != "1" || consumer[len(consumer)-1] != "pipe:1" {
 		t.Fatalf("consumer lost audio/HLS settings: %v", consumer)
 	}
-	for _, option := range []string{"-vf", "-g", "-r", "-fps_mode", "-pix_fmt", "-b:v", "-force_key_frames", "-num_capture_buffers", "-num_output_buffers"} {
+	for _, option := range []string{"-vf", "-g", "-r", "-fps_mode", "-pix_fmt", "-b:v", "-force_key_frames", "-num_capture_buffers", "-num_output_buffers", "-t"} {
 		if optionValue(consumer, option) != "" {
 			t.Fatalf("raw-video option retained: %s in %v", option, consumer)
 		}
@@ -667,86 +667,96 @@ func TestSharedReadinessRequiresValidFrameCount(t *testing.T) {
 }
 
 func TestSharedConsumerWithOfficialFFmpeg(t *testing.T) {
-	ffmpeg, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		t.Skip("requires host FFmpeg")
-	}
-	ffprobe, err := exec.LookPath("ffprobe")
-	if err != nil {
-		t.Skip("requires host ffprobe")
-	}
-	dir := t.TempDir()
-	input := filepath.Join(dir, "source.ts")
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	generate := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=30", "-f", "lavfi", "-i", "sine=frequency=997:sample_rate=48000", "-t", "0.4", "-c:v", "libx264", "-g", "6", "-pix_fmt", "yuv420p", "-c:a", "aac", "-f", "mpegts", input)
-	if out, err := generate.CombinedOutput(); err != nil {
-		t.Fatalf("generate TS: %v: %s", err, out)
-	}
-	profile := Profile{VideoCodec: "h264", VideoBitrate: "4000k", Scale: "96:-2", AudioCodec: "aac", AudioBitrate: "160k", HWAccel: "v4l2m2m"}
-	args, err := ffmpegargs.Build("unused.mp4", SourceProbe{VideoCodec: "h264", Width: 96, Height: 64, FrameRate: "30/1"}, profile, 1, 0, 0, 0, filepath.Join(dir, "seg-%d.ts"), filepath.Join(dir, "playlist.m3u8"), v4l2m2m.Caps{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	file, err := os.Open(input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	consumer := exec.CommandContext(ctx, ffmpeg, sharedConsumerArgs(args)...)
-	consumer.Stdin = file
-	var counter, errors bytes.Buffer
-	consumer.Stdout, consumer.Stderr = &counter, &errors
-	if err := consumer.Run(); err != nil {
-		t.Fatalf("official FFmpeg consumer: %v: %s", err, errors.String())
-	}
-	packetData := counter.String()
-	if count, err := countSharedPackets(&counter); err != nil || count != 12 {
-		t.Fatalf("official encoded-AU counter changed: count=%d err=%v\n%s", count, err, packetData)
-	}
-	probe := exec.CommandContext(ctx, ffprobe, "-v", "error", "-count_frames", "-show_entries", "stream=codec_type,width,height,nb_read_frames,channels,sample_rate", "-of", "json", filepath.Join(dir, "playlist.m3u8"))
-	out, err := probe.Output()
-	if err != nil {
-		t.Fatalf("probe HLS: %v: %s", err, out)
-	}
-	var streams struct {
-		Streams []struct {
-			CodecType  string `json:"codec_type"`
-			Width      int    `json:"width"`
-			Height     int    `json:"height"`
-			Frames     string `json:"nb_read_frames"`
-			Channels   int    `json:"channels"`
-			SampleRate string `json:"sample_rate"`
-		} `json:"streams"`
-	}
-	if err := json.Unmarshal(out, &streams); err != nil || len(streams.Streams) != 2 {
-		t.Fatalf("HLS streams changed: %v: %s", err, out)
-	}
-	for _, stream := range streams.Streams {
-		if stream.CodecType == "video" && (stream.Width != 96 || stream.Height != 64 || stream.Frames != "12") {
-			t.Fatalf("HLS video changed: %+v", stream)
-		}
-		if stream.CodecType == "audio" && (stream.Channels != 2 || stream.SampleRate != "48000") {
-			t.Fatalf("HLS audio settings changed: %+v", stream)
-		}
-	}
-	for _, path := range []string{input, filepath.Join(dir, "playlist.m3u8")} {
-		decode := exec.CommandContext(ctx, ffmpeg, "-v", "error", "-i", path, "-map", "0:v:0", "-f", "framehash", "-")
-		out, err := decode.Output()
-		if err != nil {
-			t.Fatalf("decode copied video: %v", err)
-		}
-		var hashes []string
-		for _, line := range strings.Split(string(out), "\n") {
-			if strings.HasPrefix(line, "0,") {
-				fields := strings.Split(line, ",")
-				hashes = append(hashes, strings.TrimSpace(fields[len(fields)-1]))
+	for _, tc := range []struct {
+		fps      string
+		duration string
+		limit    float64
+		frames   string
+	}{{"30", "0.4", 0, "12"}, {"60", "1", 1, "60"}} {
+		t.Run(tc.fps+"fps", func(t *testing.T) {
+			ffmpeg, err := exec.LookPath("ffmpeg")
+			if err != nil {
+				t.Skip("requires host FFmpeg")
 			}
-		}
-		if path == input {
-			args = hashes
-		} else if strings.Join(args, ",") != strings.Join(hashes, ",") {
-			t.Fatal("video-copy HLS changed decoded pixels")
-		}
+			ffprobe, err := exec.LookPath("ffprobe")
+			if err != nil {
+				t.Skip("requires host ffprobe")
+			}
+			dir := t.TempDir()
+			input := filepath.Join(dir, "source.ts")
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			generate := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate="+tc.fps, "-f", "lavfi", "-i", "sine=frequency=997:sample_rate=48000", "-t", tc.duration, "-c:v", "libx264", "-threads", "1", "-g", "6", "-pix_fmt", "yuv420p", "-c:a", "aac", "-f", "mpegts", input)
+			if out, err := generate.CombinedOutput(); err != nil {
+				t.Fatalf("generate TS: %v: %s", err, out)
+			}
+			profile := Profile{VideoCodec: "h264", VideoBitrate: "4000k", Scale: "96:-2", AudioCodec: "aac", AudioBitrate: "160k", HWAccel: "v4l2m2m"}
+			args, err := ffmpegargs.Build("unused.mp4", SourceProbe{VideoCodec: "h264", Width: 96, Height: 64, FrameRate: tc.fps + "/1"}, profile, 1, 0, tc.limit, 0, filepath.Join(dir, "seg-%d.ts"), filepath.Join(dir, "playlist.m3u8"), v4l2m2m.Caps{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			file, err := os.Open(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			consumer := exec.CommandContext(ctx, ffmpeg, sharedConsumerArgs(args)...)
+			consumer.Stdin = file
+			var counter, errors bytes.Buffer
+			consumer.Stdout, consumer.Stderr = &counter, &errors
+			if err := consumer.Run(); err != nil {
+				t.Fatalf("official FFmpeg consumer: %v: %s", err, errors.String())
+			}
+			packetData := counter.String()
+			expected, _ := strconv.ParseInt(tc.frames, 10, 64)
+			if count, err := countSharedPackets(&counter); err != nil || count != expected {
+				t.Fatalf("official encoded-AU counter changed: count=%d err=%v\n%s", count, err, packetData)
+			}
+			probe := exec.CommandContext(ctx, ffprobe, "-v", "error", "-count_frames", "-show_entries", "stream=codec_type,width,height,nb_read_frames,channels,sample_rate", "-of", "json", filepath.Join(dir, "playlist.m3u8"))
+			out, err := probe.Output()
+			if err != nil {
+				t.Fatalf("probe HLS: %v: %s", err, out)
+			}
+			var streams struct {
+				Streams []struct {
+					CodecType  string `json:"codec_type"`
+					Width      int    `json:"width"`
+					Height     int    `json:"height"`
+					Frames     string `json:"nb_read_frames"`
+					Channels   int    `json:"channels"`
+					SampleRate string `json:"sample_rate"`
+				} `json:"streams"`
+			}
+			if err := json.Unmarshal(out, &streams); err != nil || len(streams.Streams) != 2 {
+				t.Fatalf("HLS streams changed: %v: %s", err, out)
+			}
+			for _, stream := range streams.Streams {
+				if stream.CodecType == "video" && (stream.Width != 96 || stream.Height != 64 || stream.Frames != tc.frames) {
+					t.Fatalf("HLS video changed: %+v", stream)
+				}
+				if stream.CodecType == "audio" && (stream.Channels != 2 || stream.SampleRate != "48000") {
+					t.Fatalf("HLS audio settings changed: %+v", stream)
+				}
+			}
+			for _, path := range []string{input, filepath.Join(dir, "playlist.m3u8")} {
+				decode := exec.CommandContext(ctx, ffmpeg, "-v", "error", "-i", path, "-map", "0:v:0", "-f", "framehash", "-")
+				out, err := decode.Output()
+				if err != nil {
+					t.Fatalf("decode copied video: %v", err)
+				}
+				var hashes []string
+				for _, line := range strings.Split(string(out), "\n") {
+					if strings.HasPrefix(line, "0,") {
+						fields := strings.Split(line, ",")
+						hashes = append(hashes, strings.TrimSpace(fields[len(fields)-1]))
+					}
+				}
+				if path == input {
+					args = hashes
+				} else if strings.Join(args, ",") != strings.Join(hashes, ",") {
+					t.Fatal("video-copy HLS changed decoded pixels")
+				}
+			}
+		})
 	}
 }

@@ -174,10 +174,12 @@ func sharedConsumerArgs(args []string) []string {
 	}
 	consumer := []string{"-y", "-loglevel", "warning", "-nostdin", "-protocol_whitelist", "pipe",
 		"-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy"}
+	// Admission covers the complete source. Its EOS bounds both outputs; -t on
+	// HLS alone can drop the tail while the verification output still counts it.
 	for i := input + 2; i < len(args); i++ {
 		switch args[i] {
 		case "-c:v", "-num_capture_buffers", "-num_output_buffers", "-pix_fmt", "-b:v", "-maxrate", "-bufsize",
-			"-vf", "-preset", "-r", "-fps_mode", "-g", "-keyint_min", "-sc_threshold", "-force_key_frames", "-profile:v", "-level:v":
+			"-vf", "-preset", "-r", "-fps_mode", "-g", "-keyint_min", "-sc_threshold", "-force_key_frames", "-profile:v", "-level:v", "-t":
 			i++
 		default:
 			consumer = append(consumer, args[i])
