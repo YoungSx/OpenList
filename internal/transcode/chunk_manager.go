@@ -358,12 +358,15 @@ var runProcess = func(ctx context.Context, path string, args []string, stderr io
 // runChunk 实际启动 ffmpeg 转码该 chunk
 func (cm *ChunkManager) runChunk(ctx context.Context, cancel context.CancelFunc, s *ChunkSession, idx, gen int) {
 	defer cancel()
+	var processErr error
 
 	if s.HW {
 		// 设备同一时刻只给一个进程。这里阻塞到前一个硬件 ffmpeg 退出，
 		// 拖动抢占时新 chunk 就是靠这行等旧进程让出 /dev/video*。
 		if cm.acquireDevice(ctx) {
-			defer cm.releaseDevice()
+			defer func() {
+				releaseLocalDevice(processErr, cm.releaseDevice)
+			}()
 		}
 	}
 
@@ -398,8 +401,9 @@ func (cm *ChunkManager) runChunk(ctx context.Context, cancel context.CancelFunc,
 
 	startedAt := time.Now()
 	if err == nil {
-		err = runProcess(ctx, s.FFmpegPath, args, stderr)
+		err = runLocalTranscode(ctx, s.Job, s.ProfDef, c.StartTime, c.Duration, s.FFmpegPath, args, stderr)
 	}
+	processErr = err
 	elapsed := time.Since(startedAt)
 
 	s.mu.Lock()

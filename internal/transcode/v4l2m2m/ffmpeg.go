@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,21 @@ var ffmpegCache struct {
 	path   string
 	info   os.FileInfo
 	codecs ffmpegCodecs
+}
+
+var sharedCaptureActive = SharedCaptureActive
+
+// Ordinary Meson decoding needs a confirmed non-contiguous CAPTURE configuration.
+func SharedCaptureActive() bool {
+	return sharedCaptureState("/sys/module/meson_vdec/parameters")
+}
+
+func sharedCaptureState(directory string) bool {
+	data, err := os.ReadFile(filepath.Join(directory, "capture_contiguous"))
+	if err != nil {
+		return true
+	}
+	return strings.TrimSpace(string(data)) != "N" && strings.TrimSpace(string(data)) != "0"
 }
 
 // DetectForFFmpeg intersects device formats with the configured executable's wrappers.
@@ -48,6 +64,14 @@ func DetectForFFmpegContext(ctx context.Context, executable string) Caps {
 		if limit, ok := caps.Encode[fourcc]; ok && codecs.encode[name] {
 			usable.Encode[fourcc] = limit
 			usable.EncodeBuffers[fourcc] = caps.EncodeBuffers[fourcc]
+		}
+	}
+	if sharedCaptureActive() {
+		for format, buffers := range usable.DecodeBuffers {
+			if buffers == (QueueBuffers{Capture: 24, Output: 2}) {
+				delete(usable.Decode, format)
+				delete(usable.DecodeBuffers, format)
+			}
 		}
 	}
 	return usable

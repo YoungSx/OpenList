@@ -312,12 +312,15 @@ func (r *LocalRunner) runJobByChunks(ctx context.Context, job *Job, profile Prof
 
 // runJobLegacy 旧路径：一次性整段转码（不知道总时长时回退使用）
 func (r *LocalRunner) runJobLegacy(ctx context.Context, job *Job, profile Profile, outDir string) {
+	var processErr error
 	if hardwareSession(job, profile) {
 		if !r.mgr.Chunks.acquireDevice(ctx) {
 			_ = r.mgr.Scheduler.Finish(&FinishRequest{JobID: job.ID, Status: JobCancelled, Error: "cancelled while waiting for codec device"})
 			return
 		}
-		defer r.mgr.Chunks.releaseDevice()
+		defer func() {
+			releaseLocalDevice(processErr, r.mgr.Chunks.releaseDevice)
+		}()
 	}
 	playlistPath := filepath.Join(outDir, "playlist.m3u8")
 	segPattern := filepath.Join(outDir, "seg-%d.ts")
@@ -342,7 +345,8 @@ func (r *LocalRunner) runJobLegacy(ctx context.Context, job *Job, profile Profil
 		r.watchSegments(job, profile, outDir, stopWatcher)
 	}()
 
-	err = runProcess(ctx, ffmpegPath, args, stderr)
+	err = runLocalTranscode(ctx, job, profile, 0, 0, ffmpegPath, args, stderr)
+	processErr = err
 	close(stopWatcher)
 	watcherWG.Wait()
 	if err == nil || ctx.Err() != nil {
