@@ -27,9 +27,22 @@ cleanup() {
 trap cleanup EXIT
 
 git -C "$root" archive --prefix=OpenList/ "$backend_sha" | gzip -n >"$output/backend-source.tar.gz"
-git -C "$frontend" archive --prefix=OpenList-Frontend/ "$frontend_sha" | gzip -n >"$output/frontend-source.tar.gz"
+git -C "$frontend" archive --prefix=OpenList-Frontend/ "$frontend_sha" | gzip -n >"$work/frontend-base.tar.gz"
 tar -xzf "$output/backend-source.tar.gz" -C "$work"
-tar -xzf "$output/frontend-source.tar.gz" -C "$work"
+tar -xzf "$work/frontend-base.tar.gz" -C "$work"
+
+# Translations are generated inputs ignored by the frontend Git tree. Prepare
+# the pinned source data before Vite evaluates its locale globs, then publish
+# the exact prepared frontend sources so offline rebuilds keep every language.
+python3 "$work/OpenList/scripts/prepare-onecloud-i18n.py" "$work/OpenList-Frontend"
+(cd "$work/OpenList-Frontend" && node scripts/i18n.mjs)
+python3 "$work/OpenList/scripts/test-onecloud-i18n.py" --frontend "$work/OpenList-Frontend" --source-only
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u=rwX,go=rX \
+    -C "$work" -cf - OpenList-Frontend | gzip -n >"$output/frontend-source.tar.gz"
+i18n_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_archive_sha256"])' \
+    "$work/OpenList-Frontend/I18N_PROVENANCE.json")
+i18n_locales=$(python3 -c 'import json,sys; print(",".join(json.load(open(sys.argv[1]))["locales"]))' \
+    "$work/OpenList-Frontend/I18N_PROVENANCE.json")
 
 (
     cd "$work/OpenList-Frontend"
@@ -40,6 +53,7 @@ tar -xzf "$output/frontend-source.tar.gz" -C "$work"
     pnpm build
     test -s dist/index.html
 )
+python3 "$work/OpenList/scripts/test-onecloud-i18n.py" --frontend "$work/OpenList-Frontend"
 mkdir "$work/image"
 (
     cd "$work/OpenList"
@@ -67,6 +81,8 @@ docker build --platform "$platform" --tag "$image" --provenance=false \
     --label "org.opencontainers.image.version=$version" \
     --label "org.opencontainers.image.base.name=$base" \
     --label "org.openlist.frontend.revision=$frontend_sha" \
+    --label "org.openlist.i18n.archive.sha256=$i18n_sha" \
+    --label "org.openlist.i18n.locales=$i18n_locales" \
     -f - "$work/image" <<DOCKERFILE
 FROM $base
 USER root
@@ -99,6 +115,7 @@ docker save "$image" | gzip -n -1 >"$output/openlist-onecloud-armv7.tar.gz"
     printf 'image=%s\nbase=%s\nplatform=%s\n' "$image" "$base" "$platform"
     printf 'image_id=%s\n' "$(docker image inspect --format '{{.Id}}' "$image")"
     printf 'backend=%s\nfrontend=%s\n' "$backend_sha" "$frontend_sha"
+    printf 'i18n_archive_sha256=%s\ni18n_locales=%s\n' "$i18n_sha" "$i18n_locales"
     printf 'go=%s\nnode=%s\npnpm=%s\n' "$(cat "$work/go-version")" "$(node --version)" "$(cat "$work/pnpm-version")"
 } >"$output/PROVENANCE"
 (

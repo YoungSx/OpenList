@@ -139,6 +139,20 @@ including retired experiments which are not compatibility instructions.
 
 ## Rebuild after cloning
 
+The image build prepares all 23 frontend languages from the checked-in official
+v4.2.9 translation source asset, with English and Simplified Chinese overrides
+for this fork's transcoding and thumbnail controls. It validates the asset hash,
+generates every dictionary entry, and checks modern and legacy language maps.
+The frontend source archive includes these prepared dictionaries and
+`I18N_PROVENANCE.json`, so rebuilding it keeps the same language inputs. The
+packaged browser check switches English to Simplified Chinese and back, checks
+translated settings, and verifies that the choice survives a page reload.
+See the [translation input record](../../../config/onecloud-i18n/README.md).
+
+中文：镜像构建包含 23 种语言，并补齐转码和缩略图选项的中英文文案。
+固定语言包随源码保存、校验后生成字典入口；源码包包含实际使用的全部语言。
+打包后的浏览器验收检查中英文切换、刷新后的语言保持和中文设置文案。
+
 The [OneCloud ARMv7 image workflow](../../../.github/workflows/onecloud-image.yml)
 pins the frontend commit and Node version, uses the Go toolchain from
 `go.mod` and the pnpm version from the frontend manifest. It builds a

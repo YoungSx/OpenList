@@ -23,6 +23,7 @@ output/
 /bin/*
 *.json
 !renovate.json
+!/config/onecloud-i18n/**/*.json
 /build
 /data/
 /tmp/
@@ -35,3 +36,7 @@ output/
 
 .VSCodeCounter
 *.syso
+
+# Python validation helpers
+__pycache__/
+*.pyc

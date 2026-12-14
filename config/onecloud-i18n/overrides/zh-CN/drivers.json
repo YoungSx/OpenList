@@ -1,0 +1,11 @@
+{
+  "Local": {
+    "video_thumb_hwaccel": "视频缩略图硬件加速",
+    "video_thumb_hwaccel-tips": "auto：短暂等待 V4L2，不支持或解码失败时回退软件；hardware_only：要求 V4L2 解码；none：仅使用软件。设备繁忙时会报告繁忙，不会另启软件解码。",
+    "video_thumb_hwaccels": {
+      "auto": "自动，允许软件回退",
+      "hardware_only": "要求 V4L2 解码",
+      "none": "仅软件解码"
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "Local": {
+    "video_thumb_hwaccel": "Video thumbnail hardware acceleration",
+    "video_thumb_hwaccel-tips": "auto briefly waits for V4L2 and falls back to software when decoding is unsupported or fails; hardware_only requires V4L2 decoding; none uses software. A busy device is reported as busy instead of starting software decoding.",
+    "video_thumb_hwaccels": {
+      "auto": "Automatic, with software fallback",
+      "hardware_only": "Require V4L2 decoding",
+      "none": "Software only"
+    }
+  }
+}

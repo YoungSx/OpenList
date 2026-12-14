@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "source_repository": "https://github.com/OpenListTeam/OpenList-Frontend",
+  "upstream_release": "v4.2.9",
+  "source_release_id": 423166070,
+  "source_asset_id": 674184222,
+  "source_url": "https://github.com/OpenListTeam/OpenList-Frontend/releases/download/v4.2.9/i18n.tar.gz",
+  "source_archive": "translations.tar.gz",
+  "source_archive_sha256": "0799c536888c79aa2c2a5b6234d5d9a73ad57538c36d837612a5e7f742b759c3",
+  "source_archive_bytes": 879034,
+  "source_dictionary_files": 418,
+  "source_generated_entries": 22,
+  "license": "MIT"
+}
