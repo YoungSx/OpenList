@@ -1,0 +1,223 @@
+package ffmpegargs
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/OpenListTeam/OpenList/v4/internal/transcode/v4l2m2m"
+)
+
+func TestLimitScale(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		width, height, maxWidth   int
+		scale                     string
+		outputWidth, outputHeight int
+	}{
+		{"720p below 1080p limit", 1280, 720, 1920, "", 1280, 720},
+		{"1080p at limit", 1920, 1080, 1920, "", 1920, 1080},
+		{"4k to 1080p", 3840, 2160, 1920, "1920:-2", 1920, 1080},
+		{"1080p to 720p", 1920, 1080, 1280, "1280:-2", 1280, 720},
+		{"source", 3840, 2160, 0, "", 3840, 2160},
+		{"source preserves odd dimensions", 1281, 721, 0, "", 1281, 721},
+		{"odd width and height below limit", 1281, 721, 1920, "1280:720", 1280, 720},
+		{"odd height below limit", 1280, 721, 1920, "1280:720", 1280, 720},
+		{"odd width above limit", 1281, 720, 1280, "1280:-2", 1280, 720},
+		{"odd width and height above limit", 1281, 721, 1280, "1280:-2", 1280, 720},
+		{"portrait below width limit", 1080, 1920, 1920, "", 1080, 1920},
+		{"portrait above width limit", 2160, 3840, 1920, "1920:-2", 1920, 3414},
+		{"odd width limit rounds down", 1920, 1080, 1281, "1280:-2", 1280, 720},
+		{"shallow source stays encodable", 4096, 2, 1280, "1280:2", 1280, 2},
+		{"shallow odd height never grows", 8, 3, 6, "6:-2", 6, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := SourceProbe{Width: tc.width, Height: tc.height}
+			scale, err := LimitScale(probe, tc.maxWidth)
+			if err != nil || scale != tc.scale {
+				t.Fatalf("LimitScale = %q, %v; want %q", scale, err, tc.scale)
+			}
+			width, height, ok := v4l2m2m.OutputSize(probe.Width, probe.Height, scale)
+			if !ok || width != tc.outputWidth || height != tc.outputHeight {
+				t.Fatalf("output = %dx%d, %v; want %dx%d", width, height, ok, tc.outputWidth, tc.outputHeight)
+			}
+			if tc.maxWidth != 0 && (width > tc.width || height > tc.height || width > tc.maxWidth || width%2 != 0 || height%2 != 0) {
+				t.Fatalf("limited output enlarged the source or lost even alignment: %dx%d", width, height)
+			}
+		})
+	}
+}
+
+func TestLimitScaleRequiresDimensionsOnlyForFiniteLimits(t *testing.T) {
+	for _, probe := range []SourceProbe{
+		{}, {Width: 1280}, {Height: 720}, {Width: -1280, Height: 720},
+		{Width: 1, Height: 720}, {Width: 1280, Height: 1},
+	} {
+		if scale, err := LimitScale(probe, 1920); err == nil || scale != "" {
+			t.Errorf("finite limit accepted unusable dimensions %+v: %q, %v", probe, scale, err)
+		}
+		if scale, err := LimitScale(probe, 0); err != nil || scale != "" {
+			t.Errorf("source profile changed for %+v: %q, %v", probe, scale, err)
+		}
+	}
+	for _, limit := range []int{-1, 1} {
+		if scale, err := LimitScale(SourceProbe{Width: 1280, Height: 720}, limit); err == nil || scale != "" {
+			t.Errorf("invalid limit %d was accepted: %q, %v", limit, scale, err)
+		}
+	}
+}
+
+func TestResolutionLimitCommandsAcrossEncoders(t *testing.T) {
+	for _, hw := range []string{"none", "vaapi", "qsv", "v4l2m2m"} {
+		t.Run(hw, func(t *testing.T) {
+			for _, tc := range []struct {
+				name                    string
+				width, height, maxWidth int
+				software, hardware      string
+			}{
+				{"720p below limit", 1280, 720, 1920, "", ""},
+				{"4k to 1080p", 3840, 2160, 1920, "1920:-2", "1920:1080"},
+				{"1080p to 720p", 1920, 1080, 1280, "1280:-2", "1280:720"},
+				{"source", 3840, 2160, 0, "", ""},
+				{"source preserves odd dimensions", 1281, 721, 0, "", ""},
+				{"odd height", 1280, 721, 1920, "1280:720", "1280:720"},
+				{"odd width and height", 1281, 721, 1920, "1280:720", "1280:720"},
+				{"odd width above limit", 1281, 720, 1280, "1280:-2", "1280:720"},
+				{"portrait below width limit", 1080, 1920, 1920, "", ""},
+				{"portrait above width limit", 2160, 3840, 1920, "1920:-2", "1920:3414"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					probe := SourceProbe{VideoCodec: "hevc", PixFmt: "yuv420p", Width: tc.width, Height: tc.height}
+					scale, err := LimitScale(probe, tc.maxWidth)
+					if err != nil {
+						t.Fatal(err)
+					}
+					profile := Profile{VideoCodec: "h264", HWAccel: hw, Scale: scale}
+					caps := v4l2m2m.Caps{}
+					if hw == "v4l2m2m" {
+						caps.Encode = map[string]v4l2m2m.Size{"H264": {Width: 4096, Height: 4096}}
+					}
+					args, err := Build("input.mp4", probe, profile, 2, 0, 4, 0, "seg-%d.ts", "playlist.m3u8", caps)
+					if err != nil {
+						t.Fatal(err)
+					}
+					filter := ""
+					if tc.software != "" {
+						switch hw {
+						case "vaapi":
+							filter = "scale_vaapi=" + tc.hardware
+						case "qsv":
+							filter = "scale_qsv=" + tc.hardware
+						default:
+							filter = "scale=" + tc.software
+						}
+					}
+					if got := value(args, "-vf"); got != filter {
+						t.Fatalf("video filter = %q, want %q: %v", got, filter, args)
+					}
+					encoder := map[string]string{"none": "libx264", "vaapi": "h264_vaapi", "qsv": "h264_qsv", "v4l2m2m": "h264_v4l2m2m"}[hw]
+					if got := value(args[slices.Index(args, "-i"):], "-c:v"); got != encoder {
+						t.Fatalf("encoder = %q, want %q: %v", got, encoder, args)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestResolutionLimitKeeps720pHardwareEncoderAndSeekTimeline(t *testing.T) {
+	probe := SourceProbe{VideoCodec: "hevc", PixFmt: "yuv420p", Width: 1280, Height: 720}
+	scale, err := LimitScale(probe, 1920)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps := v4l2m2m.Caps{
+		Decode: map[string]v4l2m2m.Size{"HEVC": {Width: 1280, Height: 720}},
+		Encode: map[string]v4l2m2m.Size{"H264": {Width: 1280, Height: 720}},
+	}
+	for _, start := range []float64{0, 6} {
+		args, err := Build("input.mp4", probe, Profile{VideoCodec: "h264", HWAccel: "v4l2m2m", Scale: scale},
+			2, start, 4, 0, "seg-%d.ts", "playlist.m3u8", caps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := slices.Index(args, "-i")
+		if value(args[:input], "-c:v") != "hevc_v4l2m2m" || value(args[input:], "-c:v") != "h264_v4l2m2m" {
+			t.Fatalf("720p source lost hardware acceleration under a 1080p limit: %v", args)
+		}
+		filter := ""
+		if start > 0 {
+			filter = "setpts=PTS-STARTPTS"
+		}
+		if value(args, "-vf") != filter {
+			t.Fatalf("unnecessary scaling or missing seek timestamp filter: %v", args)
+		}
+	}
+}
+
+func TestSourceLimitPreservesExistingCommands(t *testing.T) {
+	for _, hw := range []string{"none", "vaapi", "qsv", "v4l2m2m"} {
+		for _, probe := range []SourceProbe{{}, {Width: 1281, Height: 721}, {Width: 3840, Height: 2160}} {
+			profile := Profile{VideoCodec: "h264", HWAccel: hw, VideoBitrate: "2000k"}
+			before, err := Build("input.mp4", probe, profile, 2, 0, 4, 0, "seg-%d.ts", "playlist.m3u8", v4l2m2m.Caps{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile.Scale, err = LimitScale(probe, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := Build("input.mp4", probe, profile, 2, 0, 4, 0, "seg-%d.ts", "playlist.m3u8", v4l2m2m.Caps{})
+			if err != nil || !slices.Equal(before, after) {
+				t.Fatalf("source commands changed for %s, %+v: %v\nbefore %v\nafter %v", hw, probe, err, before, after)
+			}
+		}
+	}
+}
+
+func TestRotationUsesDisplayWidthForLimitAndEncoder(t *testing.T) {
+	for _, rotation := range []int{90, -90, 270, -270, 450} {
+		probe := SourceProbe{VideoCodec: "h264", PixFmt: "yuv420p", Width: 1920, Height: 1080, Rotation: rotation}
+		width, height := probe.DisplaySize()
+		if width != 1080 || height != 1920 {
+			t.Fatalf("rotation %d: display size %dx%d", rotation, width, height)
+		}
+		scale, err := LimitScale(probe, 1280)
+		if err != nil || scale != "" {
+			t.Fatalf("rotated portrait was enlarged: %q, %v", scale, err)
+		}
+		for _, hw := range []string{"none", "vaapi", "qsv", "v4l2m2m"} {
+			caps := v4l2m2m.Caps{}
+			if hw == "v4l2m2m" {
+				caps.Decode = map[string]v4l2m2m.Size{"H264": {Width: 1920, Height: 1088}}
+				caps.Encode = map[string]v4l2m2m.Size{"H264": {Width: 1920, Height: 1088}}
+			}
+			args, err := Build("input.mp4", probe, Profile{VideoCodec: "h264", HWAccel: hw, Scale: scale},
+				2, 0, 4, 0, "seg-%d.ts", "playlist.m3u8", caps)
+			if err != nil || value(args, "-vf") != "" {
+				t.Fatalf("%s: rotated source received scale: %v, %v", hw, args, err)
+			}
+			if hw == "v4l2m2m" {
+				input := slices.Index(args, "-i")
+				if value(args[:input], "-c:v") != "h264_v4l2m2m" || value(args[input:], "-c:v") != "libx264" {
+					t.Fatalf("coded decoder/display encoder limits were mixed: %v", args)
+				}
+			}
+		}
+	}
+	for _, rotation := range []int{0, 180, -180, 360} {
+		probe := SourceProbe{Width: 1920, Height: 1080, Rotation: rotation}
+		if width, height := probe.DisplaySize(); width != 1920 || height != 1080 {
+			t.Fatalf("rotation %d incorrectly swapped dimensions", rotation)
+		}
+	}
+	probe := SourceProbe{Width: 2160, Height: 3840, Rotation: 90}
+	scale, err := LimitScale(probe, 1920)
+	for _, hw := range []string{"vaapi", "qsv"} {
+		args, buildErr := Build("input.mp4", probe, Profile{HWAccel: hw, Scale: scale},
+			2, 0, 4, 0, "seg-%d.ts", "playlist.m3u8", v4l2m2m.Caps{})
+		want := "scale_" + hw + "=1920:1080"
+		if err != nil || buildErr != nil || value(args, "-vf") != want {
+			t.Fatalf("%s: rotated numeric scale %v, %v, %v; want %s", hw, args, err, buildErr, want)
+		}
+	}
+}

@@ -41,7 +41,8 @@ func Prepare(ctx context.Context, source string, probe ffmpegargs.SourceProbe,
 	if profile.RatePolicy == "" || profile.RatePolicy == "warn" {
 		return profile, nil
 	}
-	if caps.Encoder(profile.VideoCodec, probe.Width, probe.Height, profile.Scale) != "" &&
+	width, height := probe.DisplaySize()
+	if caps.Encoder(profile.VideoCodec, width, height, profile.Scale) != "" &&
 		(profile.RatePolicy == "fail" || profile.PeakBitrate != "" || profile.BufferSize != "") {
 		return profile, fmt.Errorf("official FFmpeg's V4L2 encoder does not map peak/buffer limits; use warn or an encoder with native rate-limit support")
 	}
@@ -128,22 +129,29 @@ func checkOutput(playlist string, profile ffmpegargs.Profile, expectedDuration f
 }
 
 func Candidates(profile ffmpegargs.Profile, probe ffmpegargs.SourceProbe) ([]ffmpegargs.Profile, error) {
-	width := probe.Width
-	if width <= 0 || probe.Height <= 0 {
+	sourceWidth, sourceHeight := probe.DisplaySize()
+	width := sourceWidth
+	if width <= 0 || sourceHeight <= 0 {
 		return nil, fmt.Errorf("downscale policy requires known source dimensions")
 	}
 	if profile.Scale != "" {
 		parts := strings.Split(profile.Scale, ":")
-		if len(parts) != 2 || parts[1] != "-2" {
+		if len(parts) != 2 {
 			return nil, fmt.Errorf("downscale policy requires an aspect-preserving width scale")
+		}
+		height, herr := strconv.Atoi(parts[1])
+		// LimitScale uses an explicit even height only to align odd sources
+		// or to keep -2 rounding within the original height.
+		if herr != nil || (height != -2 && (height <= 0 || height%2 != 0)) {
+			return nil, fmt.Errorf("downscale policy requires an aspect-preserving width scale or an even output size")
 		}
 		var err error
 		width, err = strconv.Atoi(parts[0])
 		if err != nil || width <= 0 {
 			return nil, fmt.Errorf("invalid downscale width")
 		}
-		if width > probe.Width {
-			width = probe.Width
+		if width > sourceWidth {
+			width = sourceWidth
 			profile.Scale = fmt.Sprintf("%d:-2", width)
 		}
 	}

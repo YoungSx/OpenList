@@ -95,6 +95,30 @@ The sibling read-token `status` endpoint reports preparation/profile/warnings an
 redacted errors without source URLs or worker secrets. The player waits through
 bounded preparation and disposes replaced HLS instances.
 
+## Output resolution limit / 输出分辨率上限
+
+`transcode_output_resolution` caps the displayed width, including FFmpeg's
+90°/270° autorotation. It keeps a smaller even-sized source unchanged and only
+scales wider sources down, preserving aspect ratio with `-2` height rounding.
+The height in the setting's label is not a separate bound: a portrait video
+can remain taller than it. This preserves the existing width-based presets.
+Odd dimensions are rounded down to even values as needed for encoding; `source`
+keeps its previous behavior, including odd dimensions. A finite limit requires
+a successful dimension probe; unknown dimensions produce an error before scheduling.
+
+Profiles retain fixed `Scale` values for local and standalone workers. VAAPI/QSV
+receive numeric filter sizes, and V4L2 encoder admission uses the same nearest
+dimension rounding as FFmpeg. Rate-policy candidate order and the shared
+runtime's exact-ratio checks remain intact. Rotated inputs use ordinary FFmpeg
+because the shared producer does not implement autorotation. Thumbnail scaling
+is independent of this setting.
+
+中文：该设置按显示宽度限制，包括旋转元数据；竖屏不以长边或高度为上限。
+上限内的偶数源不缩放，超过上限才等比缩小；奇数尺寸必要时向下对齐偶数，
+`source` 保持原行为。有限上限需要已知源尺寸，探测失败时不提交任务。
+VAAPI/QSV 使用数值尺寸，V4L2 按实际输出尺寸检查能力；码率降档、共享路径
+精确比例检查和缩略图路径保持原规则，旋转源使用普通 FFmpeg。
+
 ## Current image and limits
 
 The recorded production image is
