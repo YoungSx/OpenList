@@ -6,7 +6,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,7 +46,7 @@ func runLocalTranscode(ctx context.Context, job *Job, profile Profile, start, du
 	}
 	producer := mesonSharedArgs(job, profile, start, duration, ffmpegPath, args)
 	if producer != nil {
-		used, err := runSharedPipeline(ctx, "python3", producer, ffmpegPath, sharedConsumerArgs(args, job.Probe.AudioCodec != ""), job.Probe.FrameRate, stderr)
+		used, err := runSharedPipeline(ctx, "python3", producer, ffmpegPath, sharedConsumerArgs(args, false), job.Probe.FrameRate, stderr, sharedAudioSource{required: job.Probe.AudioCodec != "", path: job.SourceURL})
 		if used || ctx.Err() != nil {
 			return err
 		}
@@ -208,17 +211,277 @@ func sharedRational(value string) (*big.Rat, error) {
 	return new(big.Rat).SetFrac64(int64(numerator), int64(denominator)), nil
 }
 
-func countSharedPackets(reader io.Reader, frameRate string) (int64, error) {
+func verifySharedAudioSource(path, expected string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("shared audio source: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("shared audio source is not a regular file")
+	}
+	digest := sha256.New()
+	if _, err := io.Copy(digest, file); err != nil {
+		return fmt.Errorf("shared audio source checksum: %w", err)
+	}
+	if hex.EncodeToString(digest.Sum(nil)) != expected {
+		return fmt.Errorf("shared audio source changed after admission")
+	}
+	return nil
+}
+
+func verifySharedAudioHLS(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("shared audio has no HLS output")
+	}
+	playlist := args[len(args)-1]
+	info, err := os.Stat(playlist)
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("shared audio HLS playlist was not published")
+	}
+	data, err := os.ReadFile(playlist)
+	if err != nil || len(data) > 4*1024*1024 {
+		return fmt.Errorf("cannot read complete shared HLS playlist")
+	}
+	root, err := filepath.Abs(filepath.Dir(playlist))
+	if err != nil {
+		return err
+	}
+	ended, segments := false, 0
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "#EXT-X-ENDLIST" {
+			ended = true
+		}
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if filepath.IsAbs(line) || strings.ContainsAny(line, "\r\n") {
+			return fmt.Errorf("shared HLS segment is not local")
+		}
+		path := filepath.Join(root, line)
+		relative, err := filepath.Rel(root, path)
+		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("shared HLS segment is outside its output")
+		}
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+			return fmt.Errorf("shared HLS segment was not published")
+		}
+		segments++
+	}
+	if !bytes.HasPrefix(data, []byte("#EXTM3U")) || !ended || segments == 0 {
+		return fmt.Errorf("shared HLS playlist is incomplete")
+	}
+	return nil
+}
+
+// teeEscape quotes one complete slave specification for the tee muxer's first
+// tokenizer. Slave option values are separately escaped below.
+func teeEscape(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+}
+
+func teeOptionEscape(value string) string {
+	var quoted strings.Builder
+	for _, character := range value {
+		if strings.ContainsRune("\\':[]=", character) {
+			quoted.WriteByte('\\')
+		}
+		quoted.WriteRune(character)
+	}
+	return quoted.String()
+}
+
+func sharedDirectAudioArgs(args []string, source string, manifest *sharedAudioManifest) ([]string, error) {
+	if !filepath.IsAbs(source) || manifest == nil {
+		return nil, fmt.Errorf("shared direct audio requires the original absolute source")
+	}
+	input := -1
+	for i, arg := range args {
+		if arg == "-i" {
+			input = i
+			break
+		}
+	}
+	if input < 0 || input+1 >= len(args) {
+		return nil, fmt.Errorf("shared direct audio has no video input")
+	}
+	consumer := append([]string(nil), args[:input+2]...)
+	offset, err := sharedAudioTime(manifest.InputOffset)
+	if err != nil {
+		return nil, err
+	}
+	consumer = append(consumer, "-protocol_whitelist", "file", "-itsoffset", offset.FloatString(6), "-i", source,
+		"-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy")
+	options := []string{"f=hls"}
+	playlist := ""
+	for i := input + 2; i < len(args); i++ {
+		arg := args[i]
+		if arg == "-f" {
+			if i+1 >= len(args) || args[i+1] != "hls" {
+				return nil, fmt.Errorf("unexpected shared output muxer")
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "-hls_") || arg == "-start_number" {
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("missing HLS option value")
+			}
+			options = append(options, strings.TrimPrefix(arg, "-")+"="+teeOptionEscape(args[i+1]))
+			i++
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") {
+			playlist = arg
+			break
+		}
+		switch arg {
+		case "-map", "-c:v":
+			i++
+		case "-c:a", "-b:a", "-ac", "-ar", "-af", "-bsf:a", "-avoid_negative_ts", "-output_ts_offset", "-max_interleave_delta":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("missing shared audio option")
+			}
+			consumer = append(consumer, arg, args[i+1])
+			i++
+		case "-sn", "-dn":
+			consumer = append(consumer, arg)
+		default:
+			return nil, fmt.Errorf("unsupported shared audio option %s", arg)
+		}
+	}
+	if playlist == "" || optionValue(consumer, "-c:a") != "aac" ||
+		optionValue(consumer, "-ar") != "48000" || optionValue(consumer, "-ac") != "2" {
+		return nil, fmt.Errorf("shared audio requires stereo 48kHz AAC and HLS output")
+	}
+	// Both slaves receive exactly the same encoded AAC/video packets. An HLS
+	// failure is fatal (tee's default), never hidden behind a successful count.
+	slave := "[" + strings.Join(options, ":") + "]" + playlist
+	consumer = append(consumer, "-f", "tee", teeEscape(slave)+"|[f=framehash:hash=adler32:format_version=1]pipe:1")
+	return consumer, nil
+}
+
+const sharedAudioMarker = "MESON8B_SHARED_AUDIO "
+
+type sharedAudioManifest struct {
+	Version         int    `json:"version"`
+	Codec           string `json:"codec"`
+	Profile         string `json:"profile"`
+	SampleRate      int64  `json:"sample_rate"`
+	Channels        int    `json:"channels"`
+	FrameSamples    int64  `json:"frame_samples"`
+	TimeBase        string `json:"time_base"`
+	VideoOrigin     string `json:"video_origin"`
+	InputOffset     string `json:"input_offset"`
+	DecodedSamples  int64  `json:"decoded_samples"`
+	OutputSamples   int64  `json:"output_samples"`
+	ExpectedPackets int64  `json:"expected_packets"`
+	EffectiveStart  string `json:"effective_start"`
+	LogicalEnd      string `json:"logical_end"`
+	PrimingSamples  int64  `json:"priming_samples"`
+	DiscardPadding  int64  `json:"discard_padding"`
+	SourceSHA256    string `json:"source_sha256"`
+}
+
+var sharedSignedRatio = regexp.MustCompile(`^-?[0-9]+(?:/[0-9]+)?$`)
+
+func sharedAudioTime(value string) (*big.Rat, error) {
+	if len(value) > 64 || !sharedSignedRatio.MatchString(value) {
+		return nil, fmt.Errorf("invalid shared audio time %q", value)
+	}
+	parts := strings.Split(value, "/")
+	if _, err := strconv.ParseInt(parts[0], 10, 64); err != nil {
+		return nil, fmt.Errorf("invalid shared audio time %q", value)
+	}
+	if len(parts) == 2 {
+		denominator, err := strconv.ParseUint(parts[1], 10, 32)
+		if err != nil || denominator == 0 {
+			return nil, fmt.Errorf("invalid shared audio time %q", value)
+		}
+	}
+	result, ok := new(big.Rat).SetString(value)
+	if !ok {
+		return nil, fmt.Errorf("invalid shared audio time %q", value)
+	}
+	return result, nil
+}
+
+func parseSharedAudio(data []byte) (*sharedAudioManifest, error) {
+	if len(data) > 4096 {
+		return nil, fmt.Errorf("shared audio manifest is too large")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var manifest sharedAudioManifest
+	if err := decoder.Decode(&manifest); err != nil {
+		return nil, fmt.Errorf("invalid shared audio manifest: %w", err)
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return nil, fmt.Errorf("shared audio manifest has trailing data")
+	}
+	if manifest.Version != 2 || manifest.Codec != "aac" || manifest.Profile != "LC" ||
+		manifest.FrameSamples != 1024 || manifest.Channels < 1 || manifest.Channels > 8 ||
+		manifest.SampleRate <= 0 || manifest.SampleRate > 96000 ||
+		manifest.DecodedSamples <= 0 || manifest.DecodedSamples > (math.MaxInt64-96000)/48000 ||
+		manifest.OutputSamples <= 0 || manifest.ExpectedPackets <= 0 ||
+		(manifest.PrimingSamples != 0 && manifest.PrimingSamples != 1024) ||
+		manifest.DiscardPadding < 0 || manifest.DiscardPadding >= 1024 {
+		return nil, fmt.Errorf("unsupported shared audio source contract")
+	}
+	output := (manifest.DecodedSamples*48000 + manifest.SampleRate - 1) / manifest.SampleRate
+	if manifest.OutputSamples != output || manifest.ExpectedPackets != (output+1023)/1024+1 {
+		return nil, fmt.Errorf("shared audio sample counts are inconsistent")
+	}
+	if _, err := sharedRational(manifest.TimeBase); err != nil {
+		return nil, err
+	}
+	for _, value := range []string{manifest.VideoOrigin, manifest.InputOffset, manifest.EffectiveStart, manifest.LogicalEnd} {
+		if _, err := sharedAudioTime(value); err != nil {
+			return nil, err
+		}
+	}
+	digest, err := hex.DecodeString(manifest.SourceSHA256)
+	if err != nil || len(digest) != 32 {
+		return nil, fmt.Errorf("invalid shared audio source identity")
+	}
+	return &manifest, nil
+}
+
+func sharedTimeClose(actual, expected, tolerance *big.Rat) bool {
+	difference := new(big.Rat).Sub(actual, expected)
+	return difference.Abs(difference).Cmp(tolerance) <= 0
+}
+
+func sharedPacketTime(pts int64, tick *big.Rat) *big.Rat {
+	return new(big.Rat).Mul(new(big.Rat).SetInt64(pts), tick)
+}
+
+func countSharedPackets(reader io.Reader, frameRate string, sourceAudio ...*sharedAudioManifest) (int64, error) {
 	scanner := bufio.NewScanner(reader)
-	var count int64
+	var count, audioCount int64
 	rate, invalid := sharedRational(frameRate)
-	var tick *big.Rat
-	var firstPTS, previousPTS int64
+	var manifest *sharedAudioManifest
+	if len(sourceAudio) != 0 {
+		manifest = sourceAudio[0]
+	}
+	var ticks [2]*big.Rat
+	var firstVideo, previousVideo, firstAudio, previousAudio, lastAudio, lastDuration int64
+	var sampleRate int64
+	var audioCodec, audioType bool
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if strings.HasPrefix(line, "#tb ") {
 			fields := strings.Fields(line)
-			if len(fields) != 3 || fields[1] != "0:" || tick != nil || count != 0 {
+			stream := -1
+			if len(fields) == 3 && fields[1] == "0:" {
+				stream = 0
+			} else if len(fields) == 3 && fields[1] == "1:" && manifest != nil {
+				stream = 1
+			}
+			if stream < 0 || ticks[stream] != nil || count != 0 || audioCount != 0 {
 				invalid = fmt.Errorf("invalid shared framehash time base")
 				continue
 			}
@@ -227,7 +490,33 @@ func countSharedPackets(reader io.Reader, frameRate string) (int64, error) {
 				invalid = fmt.Errorf("invalid shared framehash time base: %w", err)
 				continue
 			}
-			tick = parsed
+			ticks[stream] = parsed
+			continue
+		}
+		if strings.HasPrefix(line, "#sample_rate 1:") || strings.HasPrefix(line, "#codec_id 1:") || strings.HasPrefix(line, "#media_type 1:") {
+			fields := strings.Fields(line)
+			if manifest == nil || len(fields) != 3 || audioCount != 0 {
+				invalid = fmt.Errorf("unexpected shared audio header")
+				continue
+			}
+			switch fields[0] {
+			case "#sample_rate":
+				value, err := strconv.ParseInt(fields[2], 10, 64)
+				if err != nil || sampleRate != 0 || value != 48000 {
+					invalid = fmt.Errorf("shared AAC output sample rate differs from request")
+				}
+				sampleRate = value
+			case "#codec_id":
+				if audioCodec || fields[2] != "aac" {
+					invalid = fmt.Errorf("invalid shared audio codec")
+				}
+				audioCodec = true
+			case "#media_type":
+				if audioType || fields[2] != "audio" {
+					invalid = fmt.Errorf("invalid shared audio media type")
+				}
+				audioType = true
+			}
 			continue
 		}
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -238,56 +527,109 @@ func countSharedPackets(reader io.Reader, frameRate string) (int64, error) {
 			invalid = fmt.Errorf("invalid shared framehash packet")
 			continue
 		}
+		var values [5]int64
 		valid := true
-		var pts int64
-		for i := 0; i < 5; i++ {
+		for i := range values {
 			value, err := strconv.ParseInt(strings.TrimSpace(fields[i]), 10, 64)
-			if err != nil || (i == 0 && value != 0) || (i == 4 && value <= 0) {
+			if err != nil {
 				valid = false
 			}
-			if i == 2 {
-				pts = value
-				if value == math.MinInt64 {
-					valid = false
-				}
-			}
+			values[i] = value
 		}
-		hash, err := hex.DecodeString(strings.TrimSpace(fields[5]))
-		if !valid || err != nil || len(hash) != 4 {
+		digest, err := hex.DecodeString(strings.TrimSpace(fields[5]))
+		stream, pts, duration, size := values[0], values[2], values[3], values[4]
+		if !valid || err != nil || len(digest) != 4 || size <= 0 || pts == math.MinInt64 ||
+			(stream != 0 && (stream != 1 || manifest == nil)) {
 			invalid = fmt.Errorf("invalid shared framehash packet")
 			continue
 		}
-		if tick == nil || rate == nil {
-			invalid = fmt.Errorf("shared video requires a valid frame rate and framehash time base")
-		} else {
-			if count == 0 {
-				firstPTS = pts
-			} else if pts <= previousPTS {
-				invalid = fmt.Errorf("shared video timestamps are not strictly increasing")
+		if stream == 0 {
+			if ticks[0] == nil || rate == nil {
+				invalid = fmt.Errorf("shared video requires a valid frame rate and framehash time base")
+			} else {
+				if count == 0 {
+					firstVideo = pts
+				} else if pts <= previousVideo {
+					invalid = fmt.Errorf("shared video timestamps are not strictly increasing")
+				}
+				delta := new(big.Int).Sub(big.NewInt(pts), big.NewInt(firstVideo))
+				actual := new(big.Rat).Mul(new(big.Rat).SetInt(delta), ticks[0])
+				expected := new(big.Rat).Quo(new(big.Rat).SetInt64(count), rate)
+				if !sharedTimeClose(actual, expected, ticks[0]) {
+					invalid = fmt.Errorf("shared video timestamps differ from the admitted frame rate")
+				}
 			}
-			// Avoid overflow at either timestamp extreme and preserve fractional
-			// rates exactly. A constant mux offset and one output tick of rounding
-			// are allowed; a changed playback clock is not.
-			delta := new(big.Int).Sub(big.NewInt(pts), big.NewInt(firstPTS))
-			actual := new(big.Rat).Mul(new(big.Rat).SetInt(delta), tick)
-			expected := new(big.Rat).Quo(new(big.Rat).SetInt64(count), rate)
-			difference := new(big.Rat).Sub(actual, expected)
-			if difference.Abs(difference).Cmp(tick) > 0 {
-				invalid = fmt.Errorf("shared video timestamps differ from the admitted frame rate")
+			previousVideo = pts
+			count++
+			continue
+		}
+		if ticks[1] == nil || sampleRate != 48000 || !audioCodec || !audioType || duration <= 0 {
+			invalid = fmt.Errorf("shared audio requires complete timestamp and codec headers")
+		} else {
+			if audioCount == 0 {
+				firstAudio = pts
+			} else if pts <= previousAudio {
+				invalid = fmt.Errorf("shared audio timestamps are not strictly increasing")
+			}
+			delta := new(big.Int).Sub(big.NewInt(pts), big.NewInt(firstAudio))
+			actual := new(big.Rat).Mul(new(big.Rat).SetInt(delta), ticks[1])
+			expected := new(big.Rat).Mul(new(big.Rat).SetInt64(audioCount), big.NewRat(1024, 48000))
+			tolerance := new(big.Rat).Add(ticks[1], big.NewRat(1, 48000))
+			if !sharedTimeClose(actual, expected, tolerance) {
+				invalid = fmt.Errorf("shared audio timestamps are discontinuous")
+			}
+			if audioCount > 0 && !sharedTimeClose(sharedPacketTime(lastDuration, ticks[1]), big.NewRat(1024, 48000), tolerance) {
+				invalid = fmt.Errorf("shared audio packet duration is discontinuous")
 			}
 		}
-		previousPTS = pts
-		count++
+		previousAudio, lastAudio, lastDuration = pts, pts, duration
+		audioCount++
 	}
 	if err := scanner.Err(); err != nil {
 		_, _ = io.Copy(io.Discard, reader)
 		return count, err
+	}
+	if manifest != nil {
+		if audioCount == 0 || count == 0 || ticks[0] == nil || ticks[1] == nil {
+			return count, fmt.Errorf("shared output is missing source audio or video")
+		}
+		sourceTick, _ := sharedRational(manifest.TimeBase)
+		tolerance := new(big.Rat).Add(sourceTick, ticks[0])
+		tolerance.Add(tolerance, ticks[1]).Add(tolerance, big.NewRat(1, 48000))
+		first := new(big.Rat).Sub(sharedPacketTime(firstAudio, ticks[1]), sharedPacketTime(firstVideo, ticks[0]))
+		expectedStart, _ := sharedAudioTime(manifest.EffectiveStart)
+		expectedStart.Sub(expectedStart, big.NewRat(1024, 48000))
+		if !sharedTimeClose(first, expectedStart, tolerance) {
+			invalid = fmt.Errorf("shared audio offset differs from the source")
+		}
+		// The final encoder packet may carry less than a full AAC frame's
+		// duration. Require exact encoded packet count and complete source
+		// samples, while retaining padded decoder output as separate evidence.
+		outputSamples := manifest.OutputSamples
+		allowed := audioCount == manifest.ExpectedPackets
+		if manifest.SampleRate != 48000 {
+			allowed = allowed || outputSamples%1024 == 0 && audioCount == manifest.ExpectedPackets+1 || outputSamples%1024 == 1 && audioCount == manifest.ExpectedPackets-1
+		}
+		if !allowed {
+			invalid = fmt.Errorf("shared audio packet count differs from source samples")
+		}
+		frameTime := big.NewRat(1024, 48000)
+		end := new(big.Rat).Sub(sharedPacketTime(lastAudio, ticks[1]), sharedPacketTime(firstVideo, ticks[0]))
+		end.Add(end, sharedPacketTime(lastDuration, ticks[1]))
+		minimumEnd, _ := sharedAudioTime(manifest.EffectiveStart)
+		minimumEnd.Add(minimumEnd, big.NewRat(outputSamples-1, 48000))
+		maximumEnd := new(big.Rat).Add(minimumEnd, frameTime)
+		if lastDuration <= 0 || sharedPacketTime(lastDuration, ticks[1]).Cmp(new(big.Rat).Add(frameTime, tolerance)) > 0 ||
+			end.Cmp(new(big.Rat).Sub(minimumEnd, tolerance)) < 0 || end.Cmp(new(big.Rat).Add(maximumEnd, tolerance)) > 0 {
+			invalid = fmt.Errorf("shared audio tail does not cover the source samples")
+		}
 	}
 	return count, invalid
 }
 
 type sharedAdmission struct {
 	frames int64
+	audio  *sharedAudioManifest
 	err    error
 }
 
@@ -474,7 +816,12 @@ func sharedGroupLive(directory string, group int) (bool, error) {
 	return false, nil
 }
 
-func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []string, ffmpegPath string, consumerArgs []string, frameRate string, stderr io.Writer) (bool, error) {
+type sharedAudioSource struct {
+	required bool
+	path     string
+}
+
+func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []string, ffmpegPath string, consumerArgs []string, frameRate string, stderr io.Writer, audioSource ...sharedAudioSource) (bool, error) {
 	pipeRead, pipeWrite, err := os.Pipe()
 	if err != nil {
 		return false, err
@@ -509,15 +856,33 @@ func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []
 		defer close(stderrDone)
 		reader := bufio.NewReaderSize(stderrRead, 64*1024)
 		partial := false
+		var audio *sharedAudioManifest
+		var audioErr error
 		for {
 			line, readErr := reader.ReadSlice('\n')
+			if !partial && readErr == nil && bytes.HasPrefix(line, []byte(sharedAudioMarker)) {
+				if audio != nil || audioErr != nil {
+					audioErr = fmt.Errorf("duplicate shared audio admission")
+				} else {
+					audio, audioErr = parseSharedAudio(bytes.TrimSpace(line[len(sharedAudioMarker):]))
+				}
+				continue
+			}
 			if !partial && readErr == nil && bytes.HasPrefix(line, []byte(sharedReady+" frames=")) {
 				frames, err := strconv.ParseInt(strings.TrimSpace(string(line[len(sharedReady)+len(" frames="):])), 10, 64)
 				if err != nil || frames <= 0 {
 					_, _ = output.Write(line)
 					continue
 				}
-				ready <- sharedAdmission{frames: frames}
+				if audioErr == nil && len(audioSource) != 0 {
+					required := audioSource[0].required
+					if required && audio == nil {
+						audioErr = fmt.Errorf("shared source audio manifest is missing")
+					} else if !required && audio != nil {
+						audioErr = fmt.Errorf("unexpected shared source audio manifest")
+					}
+				}
+				ready <- sharedAdmission{frames: frames, audio: audio, err: audioErr}
 				if _, copyErr := io.Copy(output, reader); copyErr != nil {
 					_, _ = io.Copy(io.Discard, reader)
 				}
@@ -544,9 +909,11 @@ func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []
 		return processErr
 	}
 	var expectedFrames int64
+	var expectedAudio *sharedAudioManifest
+	var audioPlaylist string
 	select {
 	case admitted := <-ready:
-		err, expectedFrames = admitted.err, admitted.frames
+		err, expectedFrames, expectedAudio = admitted.err, admitted.frames, admitted.audio
 	case <-ctx.Done():
 		err = ctx.Err()
 	case <-admission.C:
@@ -567,6 +934,42 @@ func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []
 	}
 	defer hashRead.Close()
 	defer hashWrite.Close()
+	if expectedAudio != nil {
+		if len(audioSource) != 1 {
+			if processErr := finishProducer(); pendingSharedCleanup(processErr) != nil {
+				return true, processErr
+			}
+			return true, fmt.Errorf("shared audio source is missing")
+		}
+		source := audioSource[0].path
+		if err = verifySharedAudioSource(source, expectedAudio.SourceSHA256); err != nil {
+			if processErr := finishProducer(); pendingSharedCleanup(processErr) != nil {
+				return true, processErr
+			}
+			return true, err
+		}
+
+		for i, arg := range consumerArgs {
+			if arg == "-f" && i+1 < len(consumerArgs) && consumerArgs[i+1] == "hls" {
+				for j := i + 2; j < len(consumerArgs); j++ {
+					if strings.HasPrefix(consumerArgs[j], "-") {
+						j++ // HLS options all have a value in the accepted command.
+						continue
+					}
+					audioPlaylist = consumerArgs[j]
+					break
+				}
+				break
+			}
+		}
+		consumerArgs, err = sharedDirectAudioArgs(consumerArgs, source, expectedAudio)
+		if err != nil {
+			if processErr := finishProducer(); pendingSharedCleanup(processErr) != nil {
+				return true, processErr
+			}
+			return true, err
+		}
+	}
 	consumer := sharedProcess(ctx, ffmpegPath, consumerArgs)
 	consumer.Stdin, consumer.Stdout, consumer.Stderr = pipeRead, hashWrite, output
 	if err = consumer.Start(); err != nil {
@@ -579,7 +982,7 @@ func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []
 	hashWrite.Close()
 	packetCount := make(chan sharedAdmission, 1)
 	go func() {
-		frames, err := countSharedPackets(hashRead, frameRate)
+		frames, err := countSharedPackets(hashRead, frameRate, expectedAudio)
 		packetCount <- sharedAdmission{frames: frames, err: err}
 	}()
 	consumerDone := waitSharedProcess(consumer)
@@ -636,6 +1039,14 @@ func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []
 	}
 	if counted.frames != expectedFrames {
 		return true, fmt.Errorf("shared video packet count %d differs from admitted %d", counted.frames, expectedFrames)
+	}
+	if expectedAudio != nil {
+		if err := verifySharedAudioHLS([]string{audioPlaylist}); err != nil {
+			return true, err
+		}
+		if err := verifySharedAudioSource(audioSource[0].path, expectedAudio.SourceSHA256); err != nil {
+			return true, err
+		}
 	}
 	return true, nil
 }

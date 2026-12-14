@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -62,6 +63,43 @@ func sharedTestInputs(t *testing.T) (*Job, Profile, []string) {
 		t.Fatal(err)
 	}
 	return job, profile, args
+}
+
+// sourceAudioMarker uses the real source-packet helper; tests never manufacture
+// an expectation from the producer's possibly damaged audio stream.
+func sourceAudioMarker(t *testing.T, source string) string {
+	t.Helper()
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("requires Python 3")
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("requires FFprobe")
+	}
+	program := `import hashlib,json,subprocess,sys
+from fractions import Fraction
+source=sys.argv[1]
+p=json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-show_packets','-show_format','-of','json',source]))
+a=next(s for s in p['streams'] if s['codec_type']=='audio')
+v=next(s for s in p['streams'] if s['codec_type']=='video')
+rate=int(a['sample_rate']);tick=Fraction(a['time_base']);vtick=Fraction(v['time_base'])
+ap=[x for x in p['packets'] if x['stream_index']==a['index']]
+vp=[x for x in p['packets'] if x['stream_index']==v['index']]
+origin=min(int(x['pts'])*vtick for x in vp)
+skip=sum(int(x.get('skip_samples',0)) for q in ap for x in q.get('side_data_list',[]) if x.get('side_data_type')=='Skip Samples')
+discard=sum(int(x.get('discard_padding',0)) for q in ap for x in q.get('side_data_list',[]) if x.get('side_data_type')=='Skip Samples')
+samples=len(ap)*1024-skip-discard;output=(samples*48000+rate-1)//rate
+m={'version':2,'codec':'aac','profile':'LC','sample_rate':rate,'channels':int(a['channels']),'frame_samples':1024,'time_base':str(tick),'video_origin':str(origin),'input_offset':str(Fraction(p['format']['start_time'])-origin),'decoded_samples':samples,'output_samples':output,'expected_packets':(output+1023)//1024+1,'effective_start':str(int(ap[0]['pts'])*tick+Fraction(skip,rate)-origin),'logical_end':str((int(ap[-1]['pts'])+int(ap[-1]['duration']))*tick-origin),'priming_samples':skip,'discard_padding':discard,'source_sha256':hashlib.sha256(open(source,'rb').read()).hexdigest()}
+print('MESON8B_SHARED_AUDIO '+json.dumps(m,separators=(',',':')))
+`
+	output, err := exec.Command("python3", "-c", program, source).Output()
+	if err != nil {
+		t.Fatalf("source audio manifest: %v", err)
+	}
+	return strings.TrimSpace(string(output))
+}
+
+func fakeSharedAudioMarker() string {
+	return `MESON8B_SHARED_AUDIO {"version":2,"codec":"aac","profile":"LC","sample_rate":48000,"channels":2,"frame_samples":1024,"time_base":"1/48000","video_origin":"0","input_offset":"0","decoded_samples":1024,"output_samples":1024,"expected_packets":2,"effective_start":"0","logical_end":"8/375","priming_samples":1024,"discard_padding":0,"source_sha256":"` + strings.Repeat("0", 64) + `"}`
 }
 
 func TestMesonSharedAdmissionAndFallbackScope(t *testing.T) {
@@ -271,6 +309,7 @@ pathlib.Path(sys.argv[1]).touch()
 
 func TestSharedPostAdmissionFailureDoesNotFallback(t *testing.T) {
 	job, profile, args := sharedTestInputs(t)
+	job.Probe.AudioCodec = ""
 	helper := os.Getenv("OPENLIST_MESON8B_SHARED_HELPER")
 	if err := os.WriteFile(helper, []byte("import sys\nprint('MESON8B_SHARED_READY frames=1',file=sys.stderr,flush=True)\nsys.exit(7)\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -539,6 +578,7 @@ while True:time.sleep(.01)
 
 func TestSharedChunkReleasesDeviceOnlyAfterBothGroupsStop(t *testing.T) {
 	job, profile, _ := sharedTestInputs(t)
+	job.Probe.AudioCodec = ""
 	dir := t.TempDir()
 	producerPID, consumerPID := filepath.Join(dir, "producer-pids"), filepath.Join(dir, "consumer-pids")
 	program := `import os,pathlib,subprocess,sys,time
@@ -813,7 +853,7 @@ func TestSharedPipelineRequiresAdmittedSourceAudio(t *testing.T) {
 		wantError                     bool
 	}{
 		{"complete AV", source, av, "aac", false},
-		{"missing required audio", source, video, "aac", true},
+		{"producer audio omitted", source, video, "aac", false},
 		{"silent source", videoSource, video, "", false},
 		{"unexpected audio", videoSource, av, "", false},
 	} {
@@ -831,7 +871,15 @@ func TestSharedPipelineRequiresAdmittedSourceAudio(t *testing.T) {
 			}
 			t.Setenv("SHARED_AUDIO_INPUT", tc.producer)
 			helper := os.Getenv("OPENLIST_MESON8B_SHARED_HELPER")
-			program := "import os,pathlib,sys\nprint('MESON8B_SHARED_READY frames=24',file=sys.stderr,flush=True)\nsys.stdout.buffer.write(pathlib.Path(os.environ['SHARED_AUDIO_INPUT']).read_bytes())\n"
+			marker := ""
+			if tc.audio != "" {
+				marker = sourceAudioMarker(t, tc.source)
+			}
+			program := "import os,pathlib,sys\n"
+			if marker != "" {
+				program += "print(" + strconv.Quote(marker) + ",file=sys.stderr,flush=True)\n"
+			}
+			program += "print('MESON8B_SHARED_READY frames=24',file=sys.stderr,flush=True)\nsys.stdout.buffer.write(pathlib.Path(os.environ['SHARED_AUDIO_INPUT']).read_bytes())\n"
 			if err := os.WriteFile(helper, []byte(program), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -881,8 +929,249 @@ func TestSharedPipelineRequiresAdmittedSourceAudio(t *testing.T) {
 	}
 }
 
+func audioFramehashManifest(t *testing.T, samples int64, rate int64) *sharedAudioManifest {
+	t.Helper()
+	output := (samples*48000 + rate - 1) / rate
+	return &sharedAudioManifest{Version: 2, Codec: "aac", Profile: "LC", SampleRate: rate,
+		Channels: 2, FrameSamples: 1024, TimeBase: fmt.Sprintf("1/%d", rate), VideoOrigin: "0", InputOffset: "0",
+		DecodedSamples: samples, OutputSamples: output, ExpectedPackets: (output+1023)/1024 + 1,
+		EffectiveStart: "0", LogicalEnd: new(big.Rat).SetFrac64(samples, rate).RatString(),
+		SourceSHA256: strings.Repeat("0", 64)}
+}
+
+func TestSharedEncodedAudioChecksSourceSamplesAndClock(t *testing.T) {
+	manifest := audioFramehashManifest(t, 4096, 48000)
+	data := "#tb 0: 1/90000\n#tb 1: 1/48000\n#media_type 1: audio\n#codec_id 1: aac\n#sample_rate 1: 48000\n"
+	data += "0,126000,126000,3000,100,00000001\n0,129000,129000,3000,100,00000002\n0,132000,132000,3000,100,00000003\n"
+	for i := int64(0); i < manifest.ExpectedPackets; i++ {
+		pts := int64(67200-1024) + i*1024
+		data += fmt.Sprintf("1,%d,%d,1024,100,00000004\n", pts, pts)
+	}
+	if count, err := countSharedPackets(strings.NewReader(data), "30/1", manifest); err != nil || count != 3 {
+		t.Fatalf("complete AAC rejected: count=%d err=%v", count, err)
+	}
+	for _, tc := range []struct{ name, data string }{
+		{"missing audio", strings.Split(data, "1,")[0]},
+		{"missing rate", strings.Replace(data, "#sample_rate 1: 48000\n", "", 1)},
+		{"wrong rate", strings.Replace(data, "#sample_rate 1: 48000", "#sample_rate 1: 44100", 1)},
+		{"duplicate rate", strings.Replace(data, "#sample_rate 1: 48000", "#sample_rate 1: 48000\n#sample_rate 1: 48000", 1)},
+		{"tail removed", data[:strings.LastIndex(strings.TrimSuffix(data, "\n"), "\n")+1]},
+		{"short tail", strings.Replace(data, "1,70272,70272,1024", "1,70272,70272,1", 1)},
+		{"large packet", strings.Replace(data, "1,70272,70272,1024", "1,70272,70272,2048", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := countSharedPackets(strings.NewReader(tc.data), "30/1", manifest); err == nil {
+				t.Fatal("incomplete AAC passed")
+			}
+		})
+	}
+	for _, fault := range []string{"shift", "drift", "duplicate", "gap"} {
+		t.Run(fault, func(t *testing.T) {
+			rows := strings.Split(data, "\n")
+			index := int64(0)
+			for i, row := range rows {
+				if !strings.HasPrefix(row, "1,") {
+					continue
+				}
+				pts := int64(67200-1024) + index*1024
+				switch fault {
+				case "shift":
+					pts += 14400
+				case "drift":
+					pts += index
+				case "duplicate":
+					if index == 2 {
+						pts -= 1024
+					}
+				case "gap":
+					if index >= 2 {
+						pts += 1024
+					}
+				}
+				rows[i] = fmt.Sprintf("1,%d,%d,1024,100,00000004", pts, pts)
+				index++
+			}
+			if _, err := countSharedPackets(strings.NewReader(strings.Join(rows, "\n")), "30/1", manifest); err == nil {
+				t.Fatal("wrong AAC clock passed")
+			}
+		})
+	}
+}
+
+func TestSharedDirectAudioRetainsAudioLeadingVideo(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("requires host FFmpeg")
+	}
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	source, input := filepath.Join(dir, "audio-leads.mp4"), filepath.Join(dir, "video.ts")
+	generate := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=30:duration=0.8", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=1", "-filter:v", "setpts=PTS+0.2/TB", "-copyts", "-c:v", "libx264", "-threads", "1", "-bf", "0", "-g", "6", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-avoid_negative_ts", "disabled", source)
+	if out, err := generate.CombinedOutput(); err != nil {
+		t.Fatalf("source:%v%s", err, out)
+	}
+	if out, err := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-i", source, "-map", "0:v:0", "-c", "copy", "-f", "mpegts", input).CombinedOutput(); err != nil {
+		t.Fatalf("mux:%v%s", err, out)
+	}
+	manifest, err := parseSharedAudio([]byte(strings.TrimPrefix(sourceAudioMarker(t, source), sharedAudioMarker)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.EffectiveStart != "-1/5" || manifest.InputOffset != "-1/5" {
+		t.Fatalf("leading audio contract:%+v", manifest)
+	}
+	args, err := ffmpegargs.Build(source, SourceProbe{VideoCodec: "h264", AudioCodec: "aac", Width: 96, Height: 64, FrameRate: "30/1"}, Profile{VideoCodec: "h264", AudioCodec: "aac", HWAccel: "v4l2m2m"}, 1, 0, 0, 0, filepath.Join(dir, "seg-%d.ts"), filepath.Join(dir, "playlist.m3u8"), v4l2m2m.Caps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := sharedDirectAudioArgs(sharedConsumerArgs(args, false), source, manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	command := exec.CommandContext(ctx, ffmpeg, consumer...)
+	command.Stdin = f
+	var packets, stderr bytes.Buffer
+	command.Stdout = &packets
+	command.Stderr = &stderr
+	if err := command.Run(); err != nil {
+		t.Fatalf("direct audio:%v%s", err, stderr.String())
+	}
+	if count, err := countSharedPackets(&packets, "30/1", manifest); err != nil || count != 24 {
+		t.Fatalf("audio leading clock count=%d err=%v", count, err)
+	}
+}
+
+func TestSharedAudioSourceIdentityFailureDoesNotFallback(t *testing.T) {
+	for _, removed := range []bool{false, true} {
+		t.Run(strconv.FormatBool(removed), func(t *testing.T) {
+			job, profile, args := sharedTestInputs(t)
+			helper := os.Getenv("OPENLIST_MESON8B_SHARED_HELPER")
+			marker := strings.Replace(fakeSharedAudioMarker(), strings.Repeat("0", 64), strings.Repeat("1", 64), 1)
+			program := "import pathlib,sys\nprint(" + strconv.Quote(marker) + ",file=sys.stderr,flush=True)\n"
+			if removed {
+				program += "pathlib.Path(" + strconv.Quote(job.SourceURL) + ").unlink()\n"
+			}
+			program += "print('MESON8B_SHARED_READY frames=1',file=sys.stderr,flush=True)\n"
+			if err := os.WriteFile(helper, []byte(program), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			previous := runProcess
+			runProcess = func(context.Context, string, []string, io.Writer) error {
+				t.Fatal("fallback after source identity admission")
+				return nil
+			}
+			defer func() { runProcess = previous }()
+			err := runLocalTranscode(context.Background(), job, profile, 0, 60, "missing-ffmpeg", args, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), "shared audio source") {
+				t.Fatalf("source identity passed: %v", err)
+			}
+		})
+	}
+}
+
+func TestSharedSourceManifestOverflowAndTrailingDataRejected(t *testing.T) {
+	for _, data := range []string{
+		fakeSharedAudioMarker() + " {}",
+		strings.Replace(fakeSharedAudioMarker(), `"decoded_samples":1024`, `"decoded_samples":9223372036854775807`, 1),
+		strings.Replace(fakeSharedAudioMarker(), `"source_sha256":"`+strings.Repeat("0", 64)+`"`, `"source_sha256":"00"`, 1),
+	} {
+		if _, err := parseSharedAudio([]byte(strings.TrimPrefix(data, sharedAudioMarker))); err == nil {
+			t.Fatal("invalid source manifest passed")
+		}
+	}
+}
+
+func TestSharedAudioManifestIsRequiredBeforeAdmission(t *testing.T) {
+	dir := t.TempDir()
+	started := filepath.Join(dir, "consumer-started")
+	consumer := pythonProgram(t, dir, "consumer.py", "import pathlib,sys\npathlib.Path(sys.argv[1]).touch()\n")
+	for _, marker := range []string{"", "MESON8B_SHARED_AUDIO {}", fakeSharedAudioMarker() + "\n" + fakeSharedAudioMarker(), strings.Replace(fakeSharedAudioMarker(), `"version":2`, `"version":1`, 1), strings.Replace(fakeSharedAudioMarker(), `"frame_samples":1024`, `"frame_samples":960`, 1)} {
+		producer := pythonProgram(t, t.TempDir(), "producer.py", "import sys\nprint("+strconv.Quote(marker)+",file=sys.stderr,flush=True)\nprint('MESON8B_SHARED_READY frames=1',file=sys.stderr,flush=True)\n")
+		used, err := runSharedPipeline(context.Background(), "python3", []string{producer}, consumer, []string{started}, "30/1", io.Discard, sharedAudioSource{required: true, path: filepath.Join(dir, "source.mp4")})
+		if used || err == nil {
+			t.Fatalf("bad audio manifest admitted: used=%v err=%v", used, err)
+		}
+		if _, err := os.Stat(started); !os.IsNotExist(err) {
+			t.Fatal("consumer started before source audio validation")
+		}
+	}
+}
+
+func TestSharedDirectAudioTeeEscapesAndFailsHLSBranch(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("requires official FFmpeg")
+	}
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source.mp4")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=30", "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", "0.4", "-c:v", "libx264", "-threads", "1", "-bf", "0", "-c:a", "aac", source)
+	if out, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("generate: %v %s", err, out)
+	}
+	input := filepath.Join(dir, "video.ts")
+	if out, err := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-i", source, "-map", "0:v:0", "-c:v", "copy", "-f", "mpegts", input).CombinedOutput(); err != nil {
+		t.Fatalf("mux: %v %s", err, out)
+	}
+	marker := sourceAudioMarker(t, source)
+	manifest, err := parseSharedAudio([]byte(strings.TrimPrefix(marker, sharedAudioMarker)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []bool{false, true} {
+		outDir := filepath.Join(dir, `space ' quote | colon : brackets [] slash \`, strconv.FormatBool(bad))
+		if err := os.MkdirAll(outDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		playlist := filepath.Join(outDir, "playlist.m3u8")
+		if bad {
+			if err := os.Mkdir(playlist, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		args, err := ffmpegargs.Build(source, SourceProbe{VideoCodec: "h264", Width: 96, Height: 64, FrameRate: "30/1"}, Profile{VideoCodec: "h264", AudioCodec: "aac", HWAccel: "v4l2m2m"}, 1, 0, 0, 0, filepath.Join(outDir, "seg-%d.ts"), playlist, v4l2m2m.Caps{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		consumer, err := sharedDirectAudioArgs(sharedConsumerArgs(args, false), source, manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		command := exec.CommandContext(ctx, ffmpeg, consumer...)
+		command.Stdin = f
+		var hash, stderr bytes.Buffer
+		command.Stdout = &hash
+		command.Stderr = &stderr
+		err = command.Run()
+		f.Close()
+		if err == nil && bad {
+			err = verifySharedAudioHLS([]string{playlist})
+		}
+		if (err != nil) != bad {
+			t.Fatalf("tee path/error bad=%v err=%v %s args=%v", bad, err, stderr.String(), consumer)
+		}
+		if !bad {
+			if count, err := countSharedPackets(&hash, "30/1", manifest); err != nil || count != 12 {
+				t.Fatalf("tee packets: %d %v %s", count, err, stderr.String())
+			}
+		}
+	}
+}
+
 func TestSharedShortSuccessCannotFallbackOrPass(t *testing.T) {
 	job, profile, args := sharedTestInputs(t)
+	job.Probe.AudioCodec = ""
 	helper := os.Getenv("OPENLIST_MESON8B_SHARED_HELPER")
 	if err := os.WriteFile(helper, []byte("import sys\nprint('MESON8B_SHARED_READY frames=2',file=sys.stderr,flush=True)\nsys.stdout.write('two source pictures')\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -928,24 +1217,36 @@ func TestSharedConsumerWithOfficialFFmpeg(t *testing.T) {
 				t.Skip("requires host ffprobe")
 			}
 			dir := t.TempDir()
-			input := filepath.Join(dir, "source.ts")
+			input := filepath.Join(dir, "source.mp4")
+			producerTS := filepath.Join(dir, "producer.ts")
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			generate := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate="+tc.fps, "-f", "lavfi", "-i", "sine=frequency=997:sample_rate=48000", "-t", tc.duration, "-c:v", "libx264", "-threads", "1", "-bf", "0", "-g", "6", "-pix_fmt", "yuv420p", "-c:a", "aac", "-f", "mpegts", input)
+			generate := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate="+tc.fps, "-f", "lavfi", "-i", "sine=frequency=997:sample_rate=48000", "-t", tc.duration, "-c:v", "libx264", "-threads", "1", "-bf", "0", "-g", "6", "-pix_fmt", "yuv420p", "-c:a", "aac", input)
 			if out, err := generate.CombinedOutput(); err != nil {
 				t.Fatalf("generate TS: %v: %s", err, out)
+			}
+			if out, err := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-i", input, "-map", "0:v:0", "-c:v", "copy", "-f", "mpegts", producerTS).CombinedOutput(); err != nil {
+				t.Fatalf("mux producer: %v: %s", err, out)
+			}
+			manifest, err := parseSharedAudio([]byte(strings.TrimPrefix(sourceAudioMarker(t, input), sharedAudioMarker)))
+			if err != nil {
+				t.Fatal(err)
 			}
 			profile := Profile{VideoCodec: "h264", VideoBitrate: "4000k", Scale: "96:-2", AudioCodec: "aac", AudioBitrate: "160k", HWAccel: "v4l2m2m"}
 			args, err := ffmpegargs.Build("unused.mp4", SourceProbe{VideoCodec: "h264", Width: 96, Height: 64, FrameRate: tc.fps + "/1"}, profile, 1, 0, tc.limit, 0, filepath.Join(dir, "seg-%d.ts"), filepath.Join(dir, "playlist.m3u8"), v4l2m2m.Caps{})
 			if err != nil {
 				t.Fatal(err)
 			}
-			file, err := os.Open(input)
+			file, err := os.Open(producerTS)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer file.Close()
-			consumer := exec.CommandContext(ctx, ffmpeg, sharedConsumerArgs(args, true)...)
+			consumerArgs, err := sharedDirectAudioArgs(sharedConsumerArgs(args, false), input, manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			consumer := exec.CommandContext(ctx, ffmpeg, consumerArgs...)
 			consumer.Stdin = file
 			var counter, errors bytes.Buffer
 			consumer.Stdout, consumer.Stderr = &counter, &errors
@@ -954,7 +1255,7 @@ func TestSharedConsumerWithOfficialFFmpeg(t *testing.T) {
 			}
 			packetData := counter.String()
 			expected, _ := strconv.ParseInt(tc.frames, 10, 64)
-			if count, err := countSharedPackets(&counter, tc.fps+"/1"); err != nil || count != expected {
+			if count, err := countSharedPackets(&counter, tc.fps+"/1", manifest); err != nil || count != expected {
 				t.Fatalf("official encoded-AU counter changed: count=%d err=%v\n%s", count, err, packetData)
 			}
 			probe := exec.CommandContext(ctx, ffprobe, "-v", "error", "-count_frames", "-show_entries", "stream=codec_type,width,height,nb_read_frames,channels,sample_rate", "-of", "json", filepath.Join(dir, "playlist.m3u8"))
