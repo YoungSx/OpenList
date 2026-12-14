@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,7 +43,7 @@ func runLocalTranscode(ctx context.Context, job *Job, profile Profile, start, du
 	}
 	producer := mesonSharedArgs(job, profile, start, duration, ffmpegPath, args)
 	if producer != nil {
-		used, err := runSharedPipeline(ctx, "python3", producer, ffmpegPath, sharedConsumerArgs(args), stderr)
+		used, err := runSharedPipeline(ctx, "python3", producer, ffmpegPath, sharedConsumerArgs(args), job.Probe.FrameRate, stderr)
 		if used || ctx.Err() != nil {
 			return err
 		}
@@ -189,12 +190,41 @@ func sharedConsumerArgs(args []string) []string {
 	return consumer
 }
 
-func countSharedPackets(reader io.Reader) (int64, error) {
+func sharedRational(value string) (*big.Rat, error) {
+	parts := strings.Split(value, "/")
+	if len(parts) != 2 {
+		return nil, fmt.Errorf("invalid shared rational %q", value)
+	}
+	numerator, nerr := strconv.ParseUint(parts[0], 10, 32)
+	denominator, derr := strconv.ParseUint(parts[1], 10, 32)
+	if nerr != nil || derr != nil || numerator == 0 || denominator == 0 {
+		return nil, fmt.Errorf("invalid shared rational %q", value)
+	}
+	return new(big.Rat).SetFrac64(int64(numerator), int64(denominator)), nil
+}
+
+func countSharedPackets(reader io.Reader, frameRate string) (int64, error) {
 	scanner := bufio.NewScanner(reader)
 	var count int64
-	var invalid error
+	rate, invalid := sharedRational(frameRate)
+	var tick *big.Rat
+	var firstPTS, previousPTS int64
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
+		if strings.HasPrefix(line, "#tb ") {
+			fields := strings.Fields(line)
+			if len(fields) != 3 || fields[1] != "0:" || tick != nil || count != 0 {
+				invalid = fmt.Errorf("invalid shared framehash time base")
+				continue
+			}
+			parsed, err := sharedRational(fields[2])
+			if err != nil {
+				invalid = fmt.Errorf("invalid shared framehash time base: %w", err)
+				continue
+			}
+			tick = parsed
+			continue
+		}
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -204,10 +234,17 @@ func countSharedPackets(reader io.Reader) (int64, error) {
 			continue
 		}
 		valid := true
+		var pts int64
 		for i := 0; i < 5; i++ {
 			value, err := strconv.ParseInt(strings.TrimSpace(fields[i]), 10, 64)
 			if err != nil || (i == 0 && value != 0) || (i == 4 && value <= 0) {
 				valid = false
+			}
+			if i == 2 {
+				pts = value
+				if value == math.MinInt64 {
+					valid = false
+				}
 			}
 		}
 		hash, err := hex.DecodeString(strings.TrimSpace(fields[5]))
@@ -215,6 +252,26 @@ func countSharedPackets(reader io.Reader) (int64, error) {
 			invalid = fmt.Errorf("invalid shared framehash packet")
 			continue
 		}
+		if tick == nil || rate == nil {
+			invalid = fmt.Errorf("shared video requires a valid frame rate and framehash time base")
+		} else {
+			if count == 0 {
+				firstPTS = pts
+			} else if pts <= previousPTS {
+				invalid = fmt.Errorf("shared video timestamps are not strictly increasing")
+			}
+			// Avoid overflow at either timestamp extreme and preserve fractional
+			// rates exactly. A constant mux offset and one output tick of rounding
+			// are allowed; a changed playback clock is not.
+			delta := new(big.Int).Sub(big.NewInt(pts), big.NewInt(firstPTS))
+			actual := new(big.Rat).Mul(new(big.Rat).SetInt(delta), tick)
+			expected := new(big.Rat).Quo(new(big.Rat).SetInt64(count), rate)
+			difference := new(big.Rat).Sub(actual, expected)
+			if difference.Abs(difference).Cmp(tick) > 0 {
+				invalid = fmt.Errorf("shared video timestamps differ from the admitted frame rate")
+			}
+		}
+		previousPTS = pts
 		count++
 	}
 	if err := scanner.Err(); err != nil {
@@ -412,7 +469,7 @@ func sharedGroupLive(directory string, group int) (bool, error) {
 	return false, nil
 }
 
-func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []string, ffmpegPath string, consumerArgs []string, stderr io.Writer) (bool, error) {
+func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []string, ffmpegPath string, consumerArgs []string, frameRate string, stderr io.Writer) (bool, error) {
 	pipeRead, pipeWrite, err := os.Pipe()
 	if err != nil {
 		return false, err
@@ -517,7 +574,7 @@ func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []
 	hashWrite.Close()
 	packetCount := make(chan sharedAdmission, 1)
 	go func() {
-		frames, err := countSharedPackets(hashRead)
+		frames, err := countSharedPackets(hashRead, frameRate)
 		packetCount <- sharedAdmission{frames: frames, err: err}
 	}()
 	consumerDone := waitSharedProcess(consumer)

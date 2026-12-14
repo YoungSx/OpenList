@@ -192,13 +192,13 @@ sys.stdout.buffer.write(b"last\n")
 first=sys.stdin.buffer.readline()
 pathlib.Path(sys.argv[1]).write_bytes(first)
 with open(sys.argv[1],"ab") as output:output.write(sys.stdin.buffer.read())
-sys.stdout.write("0,0,0,1,5,00000001\n0,1,1,1,4,00000002\n")
+sys.stdout.write("#tb 0: 1/30\n0,0,0,1,5,00000001\n0,1,1,1,4,00000002\n")
 `)
 	done := make(chan error, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	go func() {
-		used, err := runSharedPipeline(ctx, "python3", []string{producer, release}, consumer, []string{first}, io.Discard)
+		used, err := runSharedPipeline(ctx, "python3", []string{producer, release}, consumer, []string{first}, "30/1", io.Discard)
 		if !used {
 			err = fmt.Errorf("stream was not admitted: %v", err)
 		}
@@ -253,7 +253,7 @@ sys.exit(3)
 	consumer := pythonProgram(t, dir, "consumer.py", `import pathlib,sys
 pathlib.Path(sys.argv[1]).touch()
 `)
-	used, err := runSharedPipeline(context.Background(), "python3", []string{producer}, consumer, []string{started}, io.Discard)
+	used, err := runSharedPipeline(context.Background(), "python3", []string{producer}, consumer, []string{started}, "30/1", io.Discard)
 	if used || err == nil {
 		t.Fatalf("invalid admission accepted: used=%v err=%v", used, err)
 	}
@@ -502,7 +502,7 @@ while True:time.sleep(.01)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		used, err := runSharedPipeline(ctx, "python3", []string{producer, producerPID, "producer"}, consumer, []string{consumerPID, "consumer"}, io.Discard)
+		used, err := runSharedPipeline(ctx, "python3", []string{producer, producerPID, "producer"}, consumer, []string{consumerPID, "consumer"}, "30/1", io.Discard)
 		if !used || err == nil {
 			err = fmt.Errorf("cancellation hidden: used=%v err=%v", used, err)
 		}
@@ -596,7 +596,7 @@ print("MESON8B_SHARED_READY frames=1",file=sys.stderr,flush=True)
 while True:time.sleep(.01)
 `)
 	consumer := pythonProgram(t, dir, "consumer.py", "import sys\nsys.exit(4)\n")
-	used, err := runSharedPipeline(context.Background(), "python3", []string{producer, pidPath}, consumer, nil, nil)
+	used, err := runSharedPipeline(context.Background(), "python3", []string{producer, pidPath}, consumer, nil, "30/1", nil)
 	if !used || err == nil {
 		t.Fatalf("consumer failure hidden: used=%v err=%v", used, err)
 	}
@@ -615,24 +615,137 @@ print("MESON8B_SHARED_READY frames=1",file=sys.stderr,flush=True)
 sys.stderr.write("y"*131072+"\n")
 sys.stdout.buffer.write(b"payload")
 `)
-	consumer := pythonProgram(t, dir, "consumer.py", "import sys\nassert sys.stdin.buffer.read()==b'payload'\nprint('0,0,0,1,7,00000001')\n")
+	consumer := pythonProgram(t, dir, "consumer.py", "import sys\nassert sys.stdin.buffer.read()==b'payload'\nprint('#tb 0: 1/30\\n0,0,0,1,7,00000001')\n")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	used, err := runSharedPipeline(ctx, "python3", []string{producer}, consumer, nil, &limitedBuffer{maxSize: 4096})
+	used, err := runSharedPipeline(ctx, "python3", []string{producer}, consumer, nil, "30/1", &limitedBuffer{maxSize: 4096})
 	if !used || err != nil {
 		t.Fatalf("large diagnostics blocked streaming: used=%v err=%v", used, err)
 	}
 }
 
 func TestSharedPacketCounterRejectsMalformedData(t *testing.T) {
-	valid := "#format: frame checksums\n0,0,0,1,10,00000001\n"
-	if count, err := countSharedPackets(strings.NewReader(valid)); err != nil || count != 1 {
+	valid := "#format: frame checksums\n#tb 0: 1/30\n0,0,0,1,10,00000001\n"
+	if count, err := countSharedPackets(strings.NewReader(valid), "30/1"); err != nil || count != 1 {
 		t.Fatalf("native framehash rejected: count=%d err=%v", count, err)
 	}
 	for _, line := range []string{"frame=1", "0,0,0,1,0,00000001", "0,0,0,1,10,not-a-hash", "1,0,0,1,10,00000001"} {
-		if _, err := countSharedPackets(strings.NewReader(valid + line + "\n")); err == nil {
+		if _, err := countSharedPackets(strings.NewReader(valid+line+"\n"), "30/1"); err == nil {
 			t.Fatalf("malformed framehash accepted: %q", line)
 		}
+	}
+}
+
+func TestSharedPacketCounterChecksExactRelativeCadence(t *testing.T) {
+	for _, tc := range []struct {
+		name, rate, header string
+		pts                []string
+		valid              bool
+	}{
+		{"offset", "30/1", "#tb 0: 1/90000\n", []string{"126000", "129000", "132000"}, true},
+		{"negative offset", "30/1", "#tb 0: 1/90000\n", []string{"-126000", "-123000", "-120000"}, true},
+		{"fractional output ticks", "30000/1001", "#tb 0: 1/1000\n", []string{"100", "133", "167", "200", "233", "267"}, true},
+		{"fractional exact ticks", "30000/1001", "#tb 0: 1/90000\n", []string{"0", "3003", "6006"}, true},
+		{"maximum timestamps", "30/1", "#tb 0: 1/30\n", []string{"9223372036854775805", "9223372036854775806", "9223372036854775807"}, true},
+		{"minimum timestamps", "30/1", "#tb 0: 1/30\n", []string{"-9223372036854775807", "-9223372036854775806", "-9223372036854775805"}, true},
+		{"doubled clock", "30/1", "#tb 0: 1/90000\n", []string{"0", "6000", "12000"}, false},
+		{"gradual drift", "30/1", "#tb 0: 1/90000\n", []string{"0", "3001", "6002", "9003"}, false},
+		{"duplicate", "30/1", "#tb 0: 1/90000\n", []string{"0", "3000", "3000"}, false},
+		{"backwards", "30/1", "#tb 0: 1/90000\n", []string{"0", "3000", "2999"}, false},
+		{"missing timestamp", "30/1", "#tb 0: 1/90000\n", []string{"N/A"}, false},
+		{"NOPTS sentinel", "30/1", "#tb 0: 1/90000\n", []string{"-9223372036854775808"}, false},
+		{"missing time base", "30/1", "", []string{"0", "3000"}, false},
+		{"zero time base", "30/1", "#tb 0: 0/90000\n", []string{"0", "3000"}, false},
+		{"invalid time base", "30/1", "#tb 0: 1/0\n", []string{"0", "3000"}, false},
+		{"wrong time base stream", "30/1", "#tb 1: 1/90000\n", []string{"0", "3000"}, false},
+		{"repeated time base", "30/1", "#tb 0: 1/90000\n#tb 0: 1/90000\n", []string{"0", "3000"}, false},
+		{"invalid admitted rate", "30/0", "#tb 0: 1/90000\n", []string{"0", "3000"}, false},
+		{"low positive rate", "1/2", "#tb 0: 1/90000\n", []string{"0", "180000", "360000"}, true},
+		{"high positive rate", "300/1", "#tb 0: 1/90000\n", []string{"0", "300", "600"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := tc.header
+			for _, pts := range tc.pts {
+				data += "0,0," + pts + ",1,10,00000001\n"
+			}
+			count, err := countSharedPackets(strings.NewReader(data), tc.rate)
+			if (err == nil) != tc.valid || tc.valid && count != int64(len(tc.pts)) {
+				t.Fatalf("count=%d err=%v, valid=%v", count, err, tc.valid)
+			}
+		})
+	}
+}
+
+func TestSharedPipelineRejectsChangedClockWithCompleteOfficialOutput(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("requires host FFmpeg")
+	}
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source.mp4")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	generate := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=30",
+		"-frames:v", "12", "-c:v", "libx264", "-threads", "1", "-bf", "0", "-g", "6", "-qp", "0", "-pix_fmt", "yuv420p", source)
+	if out, err := generate.CombinedOutput(); err != nil {
+		t.Fatalf("generate source: %v: %s", err, out)
+	}
+	decode := func(path string) string {
+		t.Helper()
+		out, err := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough", "-f", "framemd5", "-").Output()
+		if err != nil {
+			t.Fatalf("decode output: %v", err)
+		}
+		var hashes []string
+		for _, line := range strings.Split(string(out), "\n") {
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			fields := strings.Split(line, ",")
+			hashes = append(hashes, strings.TrimSpace(fields[len(fields)-1]))
+		}
+		if len(hashes) != 12 {
+			t.Fatalf("incomplete decoded output: %d", len(hashes))
+		}
+		return strings.Join(hashes, "\n")
+	}
+	expectedContent := decode(source)
+	producer := pythonProgram(t, dir, "producer.py", `import pathlib,sys
+print("MESON8B_SHARED_READY frames=12",file=sys.stderr,flush=True)
+sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())
+`)
+	for _, doubled := range []bool{false, true} {
+		t.Run(strconv.FormatBool(doubled), func(t *testing.T) {
+			outDir := filepath.Join(dir, strconv.FormatBool(doubled))
+			if err := os.Mkdir(outDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			input := filepath.Join(outDir, "input.ts")
+			muxArgs := []string{"-nostdin", "-v", "error", "-i", source, "-map", "0:v:0", "-c:v", "copy"}
+			if doubled {
+				muxArgs = append(muxArgs, "-bsf:v", "setts=pts=2*PTS:dts=2*DTS")
+			}
+			muxArgs = append(muxArgs, "-f", "mpegts", input)
+			if out, err := exec.CommandContext(ctx, ffmpeg, muxArgs...).CombinedOutput(); err != nil {
+				t.Fatalf("mux TS: %v: %s", err, out)
+			}
+			playlist := filepath.Join(outDir, "playlist.m3u8")
+			args, err := ffmpegargs.Build(source, SourceProbe{VideoCodec: "h264", Width: 96, Height: 64, FrameRate: "30/1"},
+				Profile{VideoCodec: "h264", VideoBitrate: "4000k", Scale: "96:-2", AudioCodec: "aac", HWAccel: "v4l2m2m"},
+				1, 0, 0, 0, filepath.Join(outDir, "seg-%d.ts"), playlist, v4l2m2m.Caps{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			used, err := runSharedPipeline(ctx, "python3", []string{producer, input}, ffmpeg, sharedConsumerArgs(args), "30/1", io.Discard)
+			if !used || (err != nil) != doubled || doubled && !strings.Contains(err.Error(), "timestamps differ") {
+				t.Fatalf("used=%v err=%v doubled=%v", used, err, doubled)
+			}
+			// The failure is the playback clock, even though both HLS outputs
+			// contain all twelve independently decoded, unchanged pictures.
+			if content := decode(playlist); content != expectedContent {
+				t.Fatal("complete HLS pictures changed")
+			}
+		})
 	}
 }
 
@@ -642,7 +755,7 @@ func TestSharedShortSuccessCannotFallbackOrPass(t *testing.T) {
 	if err := os.WriteFile(helper, []byte("import sys\nprint('MESON8B_SHARED_READY frames=2',file=sys.stderr,flush=True)\nsys.stdout.write('two source pictures')\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	consumer := pythonProgram(t, t.TempDir(), "consumer.py", "import sys\nsys.stdin.buffer.read()\nprint('0,0,0,1,10,00000001')\n")
+	consumer := pythonProgram(t, t.TempDir(), "consumer.py", "import sys\nsys.stdin.buffer.read()\nprint('#tb 0: 1/30\\n0,0,0,1,10,00000001')\n")
 	previous := runProcess
 	runProcess = func(context.Context, string, []string, io.Writer) error {
 		t.Fatal("fallback after short admitted stream")
@@ -659,7 +772,7 @@ func TestSharedReadinessRequiresValidFrameCount(t *testing.T) {
 	consumer := pythonProgram(t, dir, "consumer.py", "raise RuntimeError('must not start')\n")
 	for i, marker := range []string{"MESON8B_SHARED_READY", "MESON8B_SHARED_READY frames=0", "MESON8B_SHARED_READY frames=-1", "MESON8B_SHARED_READY frames=1 junk"} {
 		producer := pythonProgram(t, dir, fmt.Sprintf("producer-%d.py", i), "import sys\nprint("+strconv.Quote(marker)+",file=sys.stderr,flush=True)\n")
-		used, err := runSharedPipeline(context.Background(), "python3", []string{producer}, consumer, nil, io.Discard)
+		used, err := runSharedPipeline(context.Background(), "python3", []string{producer}, consumer, nil, "30/1", io.Discard)
 		if used || err == nil {
 			t.Fatalf("invalid marker admitted: %q used=%v err=%v", marker, used, err)
 		}
@@ -686,7 +799,7 @@ func TestSharedConsumerWithOfficialFFmpeg(t *testing.T) {
 			input := filepath.Join(dir, "source.ts")
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			generate := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate="+tc.fps, "-f", "lavfi", "-i", "sine=frequency=997:sample_rate=48000", "-t", tc.duration, "-c:v", "libx264", "-threads", "1", "-g", "6", "-pix_fmt", "yuv420p", "-c:a", "aac", "-f", "mpegts", input)
+			generate := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate="+tc.fps, "-f", "lavfi", "-i", "sine=frequency=997:sample_rate=48000", "-t", tc.duration, "-c:v", "libx264", "-threads", "1", "-bf", "0", "-g", "6", "-pix_fmt", "yuv420p", "-c:a", "aac", "-f", "mpegts", input)
 			if out, err := generate.CombinedOutput(); err != nil {
 				t.Fatalf("generate TS: %v: %s", err, out)
 			}
@@ -709,7 +822,7 @@ func TestSharedConsumerWithOfficialFFmpeg(t *testing.T) {
 			}
 			packetData := counter.String()
 			expected, _ := strconv.ParseInt(tc.frames, 10, 64)
-			if count, err := countSharedPackets(&counter); err != nil || count != expected {
+			if count, err := countSharedPackets(&counter, tc.fps+"/1"); err != nil || count != expected {
 				t.Fatalf("official encoded-AU counter changed: count=%d err=%v\n%s", count, err, packetData)
 			}
 			probe := exec.CommandContext(ctx, ffprobe, "-v", "error", "-count_frames", "-show_entries", "stream=codec_type,width,height,nb_read_frames,channels,sample_rate", "-of", "json", filepath.Join(dir, "playlist.m3u8"))
