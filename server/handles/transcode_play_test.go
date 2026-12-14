@@ -51,6 +51,7 @@ func TestTranscodePlayAppliesProbedFiltersBeforeSubmitting(t *testing.T) {
 		conf.TranscodeMinSizeGB: "0", conf.TranscodeMinBitrateMbps: "20",
 		conf.TranscodeSourceCodecs: "hevc", conf.TranscodeSourceExtensions: "mkv",
 		conf.TranscodeFFprobePath: probePath, conf.TranscodeCachePath: t.TempDir(),
+		conf.TranscodeOutputResolution: "1920x1080",
 	} {
 		op.Cache.SetSetting(key, &model.SettingItem{Key: key, Value: value})
 	}
@@ -62,7 +63,7 @@ func TestTranscodePlayAppliesProbedFiltersBeforeSubmitting(t *testing.T) {
 		{"hevc", "10000000", "bitrate below threshold"},
 		{"hevc", "25000000", ""},
 	} {
-		payload := `{"format":{"duration":"84"},"streams":[{"codec_type":"video","codec_name":"` + tc.codec + `","bit_rate":"` + tc.bitrate + `","pix_fmt":"yuv420p","width":1920,"height":1080}]}`
+		payload := `{"format":{"duration":"84"},"streams":[{"codec_type":"video","codec_name":"` + tc.codec + `","bit_rate":"` + tc.bitrate + `","pix_fmt":"yuv420p","width":1280,"height":720}]}`
 		if err := os.WriteFile(probePath, []byte("#!/bin/sh\nprintf '%s\\n' '"+payload+"'\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -91,7 +92,22 @@ func TestTranscodePlayAppliesProbedFiltersBeforeSubmitting(t *testing.T) {
 			if !ok || !strings.HasPrefix(job.SourceURL, "http") || strings.Contains(job.SourceURL, root) {
 				t.Fatal("remote worker received a Master-only file path")
 			}
+			if len(job.Profiles) != 1 || job.Profiles[0].Scale != "" || job.Probe.Width != 1280 || job.Probe.Height != 720 {
+				t.Fatalf("720p source was enlarged for the remote worker: %+v", job.Profiles)
+			}
 			transcode.Default().Scheduler.Cancel(result.Data.JobID)
 		}
+	}
+	// A failed probe cannot safely enforce the limit; reject before scheduling.
+	if err := os.WriteFile(probePath, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	before := len(transcode.Default().Scheduler.ListJobs())
+	response := invokeHandler(t, user, map[string]string{"path": mount + "/movie.mkv"}, TranscodePlay)
+	var failed struct {
+		Code int `json:"code"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &failed); err != nil || failed.Code != 400 || len(transcode.Default().Scheduler.ListJobs()) != before {
+		t.Fatalf("failed probe was scheduled with a resolution limit: %s, %v", response.Body.String(), err)
 	}
 }

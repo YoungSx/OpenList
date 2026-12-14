@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -634,7 +635,7 @@ func ProbeSource(url string) (SourceProbe, error) {
 	args := []string{
 		"-v", "error",
 		"-protocol_whitelist", ProtocolWhitelistFor(url),
-		"-show_entries", "format=duration,size,bit_rate:stream=codec_type,codec_name,bit_rate,width,height,pix_fmt,avg_frame_rate,r_frame_rate",
+		"-show_entries", "format=duration,size,bit_rate:stream=codec_type,codec_name,bit_rate,width,height,pix_fmt,avg_frame_rate,r_frame_rate:stream_side_data=rotation:stream_tags=rotate",
 		"-of", "json",
 		url,
 	}
@@ -663,6 +664,12 @@ func ProbeSource(url string) (SourceProbe, error) {
 			PixFmt       string `json:"pix_fmt"`
 			AvgFrameRate string `json:"avg_frame_rate"`
 			FrameRate    string `json:"r_frame_rate"`
+			SideData     []struct {
+				Rotation *float64 `json:"rotation"`
+			} `json:"side_data_list"`
+			Tags struct {
+				Rotate string `json:"rotate"`
+			} `json:"tags"`
 		} `json:"streams"`
 	}
 	if err := json.Unmarshal(out, &raw); err != nil {
@@ -676,6 +683,13 @@ func ProbeSource(url string) (SourceProbe, error) {
 			p.VideoCodec = s.CodecName
 			p.Width = s.Width
 			p.Height = s.Height
+			p.Rotation, _ = strconv.Atoi(s.Tags.Rotate)
+			for _, data := range s.SideData {
+				if data.Rotation != nil {
+					p.Rotation = int(math.Round(*data.Rotation))
+					break
+				}
+			}
 			p.PixFmt = s.PixFmt
 			p.FrameRate = s.AvgFrameRate
 			if p.FrameRate == "" || p.FrameRate == "0/0" {

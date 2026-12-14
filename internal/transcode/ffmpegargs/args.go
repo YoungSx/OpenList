@@ -22,6 +22,16 @@ type SourceProbe struct {
 	AudioCodec   string  `json:"audio_codec"`
 	AudioBitrate int64   `json:"audio_bitrate"`
 	FrameRate    string  `json:"frame_rate,omitempty"`
+	Rotation     int     `json:"rotation,omitempty"` // display-matrix rotation in degrees
+}
+
+// DisplaySize matches FFmpeg's default autorotation while keeping coded
+// dimensions available for decoder capability checks.
+func (p SourceProbe) DisplaySize() (int, int) {
+	if rotation := (p.Rotation%360 + 360) % 360; rotation == 90 || rotation == 270 {
+		return p.Height, p.Width
+	}
+	return p.Width, p.Height
 }
 
 // Profile 输出转码档位
@@ -99,7 +109,8 @@ func Build(source string, probe SourceProbe, profile Profile, segDur int, startT
 	// 视频编码器
 	vcodec := pickEncoder(profile.VideoCodec, hw)
 	// V4L2 M2M 编码器同样按设备声明来选，设备编不了该格式时回退软件编码
-	if enc := v4l2.Encoder(profile.VideoCodec, probe.Width, probe.Height, profile.Scale); enc != "" {
+	outputWidth, outputHeight := probe.DisplaySize()
+	if enc := v4l2.Encoder(profile.VideoCodec, outputWidth, outputHeight, profile.Scale); enc != "" {
 		vcodec = enc
 	}
 	if peak > 0 && strings.HasSuffix(vcodec, "_v4l2m2m") &&
@@ -132,14 +143,22 @@ func Build(source string, probe SourceProbe, profile Profile, segDur int, startT
 	}
 	videoFilter := ""
 	if profile.Scale != "" {
+		scale := profile.Scale
+		if hw == "vaapi" || hw == "qsv" {
+			// These paths receive numeric geometry rather than depending on
+			// hardware-filter expression or negative-size support.
+			if w, h, ok := v4l2m2m.OutputSize(outputWidth, outputHeight, scale); ok {
+				scale = fmt.Sprintf("%d:%d", w, h)
+			}
+		}
 		// 软件 / 硬件缩放
 		switch hw {
 		case "vaapi":
-			videoFilter = "scale_vaapi=" + profile.Scale
+			videoFilter = "scale_vaapi=" + scale
 		case "qsv":
-			videoFilter = "scale_qsv=" + profile.Scale
+			videoFilter = "scale_qsv=" + scale
 		default:
-			videoFilter = "scale=" + profile.Scale
+			videoFilter = "scale=" + scale
 		}
 	}
 	if copyTS {

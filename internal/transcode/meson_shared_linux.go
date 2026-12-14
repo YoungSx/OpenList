@@ -61,7 +61,7 @@ func mesonSharedArgs(job *Job, profile Profile, start, duration float64, ffmpegP
 			return nil
 		}
 	}
-	if !hardwareSession(job, profile) || start != 0 || !filepath.IsAbs(job.SourceURL) ||
+	if !hardwareSession(job, profile) || job.Probe.Rotation%360 != 0 || start != 0 || !filepath.IsAbs(job.SourceURL) ||
 		!strings.EqualFold(filepath.Ext(job.SourceURL), ".mp4") ||
 		job.Probe.Duration <= 0 || math.IsNaN(job.Probe.Duration) || math.IsInf(job.Probe.Duration, 0) ||
 		duration < 0 || math.IsNaN(duration) || math.IsInf(duration, 0) ||

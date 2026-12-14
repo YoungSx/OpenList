@@ -201,7 +201,8 @@ func TranscodePlay(c *gin.Context) {
 		return transcode.ProbeSource(sourceURL)
 	}()
 	if perr != nil {
-		// 探测失败不阻塞流程，但记录日志；后续 playlist 会缺少总时长信息
+		// Continue filtering after a failed probe. A finite output width limit
+		// still requires dimensions; the source profile can proceed without them.
 		fmt.Printf("[transcode] probe source failed: %v\n", perr)
 		probe = transcode.SourceProbe{Size: obj.GetSize()}
 	} else if probe.Size == 0 {
@@ -214,7 +215,11 @@ func TranscodePlay(c *gin.Context) {
 		common.SuccessResp(c, gin.H{"transcode": false, "reason": dec.Reason})
 		return
 	}
-	profile := transcode.BuildProfile()
+	profile, err := transcode.BuildProfile(probe)
+	if err != nil {
+		common.ErrorResp(c, err, 400)
+		return
+	}
 	job.Profiles = []transcode.Profile{profile}
 	job.Output = transcode.BuildOutputSpec()
 	timeoutMin := setting.GetInt(conf.TranscodeJobTimeoutMin, 120)

@@ -88,15 +88,25 @@ func (c Caps) Encoder(codec string, width, height int, scale string) string {
 	if !ok {
 		return ""
 	}
+	width, height, ok = OutputSize(width, height, scale)
+	if !ok || (limit.Width > 0 && width > int(limit.Width)) || (limit.Height > 0 && height > int(limit.Height)) {
+		return ""
+	}
+	return name
+}
+
+// OutputSize evaluates integer scales with FFmpeg's nearest-dimension rounding.
+// Unknown expressions remain unresolved so callers can keep the software path.
+func OutputSize(width, height int, scale string) (int, int, bool) {
 	if scale != "" {
 		fields := strings.Split(scale, ":")
 		if len(fields) != 2 {
-			return ""
+			return 0, 0, false
 		}
 		w, errW := strconv.Atoi(fields[0])
 		h, errH := strconv.Atoi(fields[1])
 		if errW != nil || errH != nil {
-			return ""
+			return 0, 0, false
 		}
 		switch {
 		case w > 0 && h > 0:
@@ -108,18 +118,16 @@ func (c Caps) Encoder(codec string, width, height int, scale string) string {
 			width = scaledDimension(width, height, h, -w)
 			height = h
 		default:
-			return ""
+			return 0, 0, false
 		}
 	}
-	if width <= 0 || height <= 0 || (limit.Width > 0 && width > int(limit.Width)) || (limit.Height > 0 && height > int(limit.Height)) {
-		return ""
-	}
-	return name
+	return width, height, width > 0 && height > 0
 }
 
 func scaledDimension(value, original, target, alignment int) int {
-	// Round up conservatively; FFmpeg's scale filter may round the last pixel down.
-	n := (int64(value)*int64(target) + int64(original*alignment) - 1) / int64(original*alignment)
+	// av_rescale(..., AV_ROUND_NEAR_INF), including half-way values.
+	d := int64(original) * int64(alignment)
+	n := (int64(value)*int64(target) + d/2) / d
 	return int(n) * alignment
 }
 

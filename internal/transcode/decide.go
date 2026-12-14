@@ -5,6 +5,7 @@ import (
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/setting"
+	"github.com/OpenListTeam/OpenList/v4/internal/transcode/ffmpegargs"
 )
 
 // DecideRequest 决策器输入
@@ -86,30 +87,35 @@ func getExt(name string) string {
 	return name[i:]
 }
 
-// BuildProfile 根据当前全局设置构建默认 Profile
-func BuildProfile() Profile {
+// BuildProfile applies the configured width limit before sending a fixed Scale
+// to either the local runner or a remote worker. Portrait videos use the same
+// width limit; the setting is not a bounding box or a longest-edge limit.
+func BuildProfile(probe SourceProbe) (Profile, error) {
 	res := setting.GetStr(conf.TranscodeOutputResolution)
-	scale := ""
+	width := 0
 	name := "default"
 	switch res {
 	case "source":
-		scale = ""
 		name = "source"
 	case "3840x2160":
-		scale = "3840:-2"
+		width = 3840
 		name = "2160p"
 	case "2560x1440":
-		scale = "2560:-2"
+		width = 2560
 		name = "1440p"
 	case "1920x1080":
-		scale = "1920:-2"
+		width = 1920
 		name = "1080p"
 	case "1280x720":
-		scale = "1280:-2"
+		width = 1280
 		name = "720p"
 	case "854x480":
-		scale = "854:-2"
+		width = 854
 		name = "480p"
+	}
+	scale, err := ffmpegargs.LimitScale(probe, width)
+	if err != nil {
+		return Profile{}, err
 	}
 	return Profile{
 		Name:         name,
@@ -122,7 +128,7 @@ func BuildProfile() Profile {
 		RatePolicy:   setting.GetStr(conf.TranscodeRatePolicy, "warn"),
 		PeakBitrate:  setting.GetStr(conf.TranscodePeakBitrate),
 		BufferSize:   setting.GetStr(conf.TranscodeBufferSize),
-	}
+	}, nil
 }
 
 // BuildOutputSpec 根据当前全局设置构建输出规格
