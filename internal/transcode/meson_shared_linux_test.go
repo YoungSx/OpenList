@@ -99,7 +99,8 @@ func TestMesonSharedAdmissionAndFallbackScope(t *testing.T) {
 		{"nonexact scale", func(_ *Job, p *Profile) { p.Scale = "1000:-2" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			j, p := *job, profile
+			j := Job{SourceURL: job.SourceURL, Probe: job.Probe}
+			p := profile
 			tc.edit(&j, &p)
 			if got := mesonSharedArgs(&j, p, 0, 60, "ffmpeg", args); got != nil {
 				t.Fatalf("unsupported profile admitted: %v", got)
