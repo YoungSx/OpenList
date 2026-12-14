@@ -141,7 +141,7 @@ func TestSharedOutputSizePreservesScaleRounding(t *testing.T) {
 
 func TestSharedConsumerKeepsAudioHLSAndDropsRawVideoWork(t *testing.T) {
 	_, _, args := sharedTestInputs(t)
-	consumer := sharedConsumerArgs(args)
+	consumer := sharedConsumerArgs(args, true)
 	if optionValue(consumer, "-i") != "pipe:0" || optionValue(consumer, "-c:v") != "copy" ||
 		optionValue(consumer, "-c:a") != "aac" || optionValue(consumer, "-b:a") != "160k" ||
 		optionValue(consumer, "-ac") != "2" || optionValue(consumer, "-ar") != "48000" ||
@@ -153,6 +153,12 @@ func TestSharedConsumerKeepsAudioHLSAndDropsRawVideoWork(t *testing.T) {
 		if optionValue(consumer, option) != "" {
 			t.Fatalf("raw-video option retained: %s in %v", option, consumer)
 		}
+	}
+	if !slices.Contains(consumer, "0:a:0") || slices.Contains(consumer, "0:a:0?") {
+		t.Fatalf("source audio is optional: %v", consumer)
+	}
+	if silent := sharedConsumerArgs(args, false); slices.Contains(silent, "0:a:0") || slices.Contains(silent, "0:a:0?") {
+		t.Fatalf("silent source maps unexpected audio: %v", silent)
 	}
 }
 
@@ -737,7 +743,7 @@ sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())
 			if err != nil {
 				t.Fatal(err)
 			}
-			used, err := runSharedPipeline(ctx, "python3", []string{producer, input}, ffmpeg, sharedConsumerArgs(args), "30/1", io.Discard)
+			used, err := runSharedPipeline(ctx, "python3", []string{producer, input}, ffmpeg, sharedConsumerArgs(args, false), "30/1", io.Discard)
 			if !used || (err != nil) != doubled || doubled && !strings.Contains(err.Error(), "timestamps differ") {
 				t.Fatalf("used=%v err=%v doubled=%v", used, err, doubled)
 			}
@@ -745,6 +751,131 @@ sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())
 			// contain all twelve independently decoded, unchanged pictures.
 			if content := decode(playlist); content != expectedContent {
 				t.Fatal("complete HLS pictures changed")
+			}
+		})
+	}
+}
+
+func TestSharedPipelineRequiresAdmittedSourceAudio(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("requires host FFmpeg")
+	}
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("requires host ffprobe")
+	}
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	run := func(args ...string) {
+		t.Helper()
+		if output, err := exec.CommandContext(ctx, ffmpeg, args...).CombinedOutput(); err != nil {
+			t.Fatalf("official FFmpeg: %v: %s", err, output)
+		}
+	}
+	source := filepath.Join(dir, "source.mp4")
+	run("-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=30",
+		"-f", "lavfi", "-i", "sine=frequency=997:sample_rate=48000", "-t", "0.8",
+		"-c:v", "libx264", "-threads", "1", "-bf", "0", "-g", "6", "-qp", "0", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-b:a", "160k", "-ac", "2", source)
+	videoSource := filepath.Join(dir, "video.mp4")
+	run("-nostdin", "-v", "error", "-i", source, "-map", "0:v:0", "-c", "copy", videoSource)
+	av, video := filepath.Join(dir, "av.ts"), filepath.Join(dir, "video.ts")
+	run("-nostdin", "-v", "error", "-i", source, "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-f", "mpegts", av)
+	run("-nostdin", "-v", "error", "-i", source, "-map", "0:v:0", "-c", "copy", "-f", "mpegts", video)
+	content := func(path string) string {
+		t.Helper()
+		output, err := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-i", path,
+			"-map", "0:v:0", "-fps_mode", "passthrough", "-f", "framemd5", "-").Output()
+		if err != nil {
+			t.Fatalf("decode video: %v", err)
+		}
+		var rows []string
+		for _, line := range strings.Split(string(output), "\n") {
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			fields := strings.Split(line, ",")
+			rows = append(rows, strings.TrimSpace(fields[4])+","+strings.TrimSpace(fields[5]))
+		}
+		if len(rows) != 24 {
+			t.Fatalf("incomplete video: %d", len(rows))
+		}
+		return strings.Join(rows, "\n")
+	}
+	expected := content(source)
+	if content(video) != expected {
+		t.Fatal("audio removal changed complete video pixels")
+	}
+	for _, tc := range []struct {
+		name, source, producer, audio string
+		wantError                     bool
+	}{
+		{"complete AV", source, av, "aac", false},
+		{"missing required audio", source, video, "aac", true},
+		{"silent source", videoSource, video, "", false},
+		{"unexpected audio", videoSource, av, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job, profile, _ := sharedTestInputs(t)
+			job.SourceURL = tc.source
+			job.Probe = SourceProbe{Duration: 0.8, VideoCodec: "h264", AudioCodec: tc.audio,
+				PixFmt: "yuv420p", Width: 96, Height: 64, FrameRate: "30/1"}
+			profile.Scale = "96:-2"
+			out := filepath.Join(t.TempDir(), "playlist.m3u8")
+			args, err := ffmpegargs.Build(tc.source, job.Probe, profile, 1, 0, 0.8, 0,
+				filepath.Join(filepath.Dir(out), "seg-%d.ts"), out, v4l2m2m.Caps{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("SHARED_AUDIO_INPUT", tc.producer)
+			helper := os.Getenv("OPENLIST_MESON8B_SHARED_HELPER")
+			program := "import os,pathlib,sys\nprint('MESON8B_SHARED_READY frames=24',file=sys.stderr,flush=True)\nsys.stdout.buffer.write(pathlib.Path(os.environ['SHARED_AUDIO_INPUT']).read_bytes())\n"
+			if err := os.WriteFile(helper, []byte(program), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			previous := runProcess
+			runProcess = func(context.Context, string, []string, io.Writer) error {
+				t.Fatal("fallback after audio stream admission")
+				return nil
+			}
+			defer func() { runProcess = previous }()
+			if mesonSharedArgs(job, profile, 0, 0.8, ffmpeg, args) == nil {
+				t.Fatal("source admission declined")
+			}
+			err = runLocalTranscode(ctx, job, profile, 0, 0.8, ffmpeg, args, io.Discard)
+			if (err != nil) != tc.wantError || tc.wantError && !strings.Contains(err.Error(), "shared FFmpeg") {
+				t.Fatalf("audio preservation result: %v, wantError=%v", err, tc.wantError)
+			}
+			if tc.wantError {
+				return
+			}
+			if content(out) != expected {
+				t.Fatal("complete HLS video changed")
+			}
+			output, err := exec.CommandContext(ctx, ffprobe, "-v", "error", "-count_packets",
+				"-select_streams", "a", "-show_entries", "stream=codec_name,nb_read_packets", "-of", "json", out).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var probe struct {
+				Streams []struct {
+					Codec   string `json:"codec_name"`
+					Packets string `json:"nb_read_packets"`
+				} `json:"streams"`
+			}
+			if err := json.Unmarshal(output, &probe); err != nil {
+				t.Fatal(err)
+			}
+			if tc.audio == "" {
+				if len(probe.Streams) != 0 {
+					t.Fatal("silent source gained audio")
+				}
+			} else if len(probe.Streams) != 1 || probe.Streams[0].Codec != "aac" {
+				t.Fatal("complete AV output lost AAC")
+			} else if count, err := strconv.Atoi(probe.Streams[0].Packets); err != nil || count <= 0 {
+				t.Fatal("AAC output has no packets")
 			}
 		})
 	}
@@ -814,7 +945,7 @@ func TestSharedConsumerWithOfficialFFmpeg(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer file.Close()
-			consumer := exec.CommandContext(ctx, ffmpeg, sharedConsumerArgs(args)...)
+			consumer := exec.CommandContext(ctx, ffmpeg, sharedConsumerArgs(args, true)...)
 			consumer.Stdin = file
 			var counter, errors bytes.Buffer
 			consumer.Stdout, consumer.Stderr = &counter, &errors

@@ -43,7 +43,7 @@ func runLocalTranscode(ctx context.Context, job *Job, profile Profile, start, du
 	}
 	producer := mesonSharedArgs(job, profile, start, duration, ffmpegPath, args)
 	if producer != nil {
-		used, err := runSharedPipeline(ctx, "python3", producer, ffmpegPath, sharedConsumerArgs(args), job.Probe.FrameRate, stderr)
+		used, err := runSharedPipeline(ctx, "python3", producer, ffmpegPath, sharedConsumerArgs(args, job.Probe.AudioCodec != ""), job.Probe.FrameRate, stderr)
 		if used || ctx.Err() != nil {
 			return err
 		}
@@ -162,7 +162,7 @@ func optionValue(args []string, name string) string {
 	return ""
 }
 
-func sharedConsumerArgs(args []string) []string {
+func sharedConsumerArgs(args []string, audio bool) []string {
 	input := -1
 	for i, arg := range args {
 		if arg == "-i" {
@@ -174,7 +174,12 @@ func sharedConsumerArgs(args []string) []string {
 		return nil
 	}
 	consumer := []string{"-y", "-loglevel", "warning", "-nostdin", "-protocol_whitelist", "pipe",
-		"-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy"}
+		"-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-c:v", "copy"}
+	if audio {
+		// Source admission promised AAC. Losing that stream is an error, not
+		// a successful silent transcode; a source without audio stays silent.
+		consumer = append(consumer, "-map", "0:a:0")
+	}
 	// Admission covers the complete source. Its EOS bounds both outputs; -t on
 	// HLS alone can drop the tail while the verification output still counts it.
 	for i := input + 2; i < len(args); i++ {
