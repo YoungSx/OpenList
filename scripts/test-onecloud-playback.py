@@ -68,7 +68,7 @@ def check_browser(base, token, chromium):
 
     ready = """() => {
         const video = document.querySelector("video");
-        return video?.readyState >= 2 && video.videoWidth === 320 && Number.isFinite(video.duration);
+        return video?.readyState >= 2 && video.videoWidth === 320 && Math.abs(video.duration - 11.28) < .15;
     }"""
     play = """async () => {
         const video = document.querySelector("video");
