@@ -20,7 +20,7 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestTranscodePlayAppliesProbedFiltersBeforeSubmitting(t *testing.T) {
+func TestTranscodePlayStartsWithoutOpeningTheSource(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake ffprobe uses a shell script")
 	}
@@ -56,58 +56,37 @@ func TestTranscodePlayAppliesProbedFiltersBeforeSubmitting(t *testing.T) {
 		op.Cache.SetSetting(key, &model.SettingItem{Key: key, Value: value})
 	}
 	user := &model.User{Username: "test-admin", BasePath: "/", Role: model.ADMIN}
-	for _, tc := range []struct {
-		codec, bitrate, reason string
-	}{
-		{"h264", "25000000", "codec not in list"},
-		{"hevc", "10000000", "bitrate below threshold"},
-		{"hevc", "25000000", ""},
-	} {
-		payload := `{"format":{"duration":"84"},"streams":[{"codec_type":"video","codec_name":"` + tc.codec + `","bit_rate":"` + tc.bitrate + `","pix_fmt":"yuv420p","width":1280,"height":720}]}`
-		if err := os.WriteFile(probePath, []byte("#!/bin/sh\nprintf '%s\\n' '"+payload+"'\n"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		before := len(transcode.Default().Scheduler.ListJobs())
+	marker := filepath.Join(t.TempDir(), "probe-called")
+	if err := os.WriteFile(probePath, []byte("#!/bin/sh\ntouch '"+marker+"'\nkill -KILL $$\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var firstJob string
+	for range 2 {
 		response := invokeHandler(t, user, map[string]string{"path": mount + "/movie.mkv"}, TranscodePlay)
 		var result struct {
 			Code int `json:"code"`
 			Data struct {
 				Transcode bool   `json:"transcode"`
-				Reason    string `json:"reason"`
 				JobID     string `json:"job_id"`
 			} `json:"data"`
 		}
-		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || result.Code != 200 {
-			t.Fatalf("unexpected response: %s (error %v)", response.Body.String(), err)
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || result.Code != 200 || !result.Data.Transcode || result.Data.JobID == "" {
+			t.Fatalf("unprobed source was rejected: %s (error %v)", response.Body.String(), err)
 		}
-		if tc.reason != "" {
-			if result.Data.Transcode || result.Data.Reason != tc.reason || len(transcode.Default().Scheduler.ListJobs()) != before {
-				t.Fatalf("filtered source was submitted: %s", response.Body.String())
-			}
-		} else {
-			if !result.Data.Transcode || result.Data.JobID == "" {
-				t.Fatalf("matching source was rejected: %s", response.Body.String())
-			}
-			job, ok := transcode.Default().Scheduler.Get(result.Data.JobID)
-			if !ok || !strings.HasPrefix(job.SourceURL, "http") || strings.Contains(job.SourceURL, root) {
-				t.Fatal("remote worker received a Master-only file path")
-			}
-			if len(job.Profiles) != 1 || job.Profiles[0].Scale != "" || job.Probe.Width != 1280 || job.Probe.Height != 720 {
-				t.Fatalf("720p source was enlarged for the remote worker: %+v", job.Profiles)
-			}
-			transcode.Default().Scheduler.Cancel(result.Data.JobID)
+		job, ok := transcode.Default().Scheduler.Get(result.Data.JobID)
+		if !ok || !strings.HasPrefix(job.SourceURL, "http") || strings.Contains(job.SourceURL, root) {
+			t.Fatal("remote worker received a Master-only file path")
 		}
+		if job.Probe != (transcode.SourceProbe{Size: int64(len("test source"))}) || len(job.Profiles) != 1 || !strings.Contains(job.Profiles[0].Scale, "min(iw,1920)") {
+			t.Fatalf("job depends on probed metadata: probe=%+v profiles=%+v", job.Probe, job.Profiles)
+		}
+		if firstJob != "" && firstJob != job.ID {
+			t.Fatal("repeated playback did not reuse its job")
+		}
+		firstJob = job.ID
 	}
-	// A failed probe cannot safely enforce the limit; reject before scheduling.
-	if err := os.WriteFile(probePath, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	before := len(transcode.Default().Scheduler.ListJobs())
-	response := invokeHandler(t, user, map[string]string{"path": mount + "/movie.mkv"}, TranscodePlay)
-	var failed struct {
-		Code int `json:"code"`
-	}
-	if err := json.Unmarshal(response.Body.Bytes(), &failed); err != nil || failed.Code != 400 || len(transcode.Default().Scheduler.ListJobs()) != before {
-		t.Fatalf("failed probe was scheduled with a resolution limit: %s, %v", response.Body.String(), err)
+	transcode.Default().Scheduler.Cancel(firstJob)
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("playback executed ffprobe: %v", err)
 	}
 }

@@ -132,7 +132,19 @@ func Candidates(profile ffmpegargs.Profile, probe ffmpegargs.SourceProbe) ([]ffm
 	sourceWidth, sourceHeight := probe.DisplaySize()
 	width := sourceWidth
 	if width <= 0 || sourceHeight <= 0 {
-		return nil, fmt.Errorf("downscale policy requires known source dimensions")
+		// The existing output rate trials can resolve geometry themselves.
+		// Keep the configured ceiling and never probe the source separately.
+		result := []ffmpegargs.Profile{profile}
+		for _, candidate := range []int{1280, 854, 640, 426, 320} {
+			if profile.WidthLimit > 0 && candidate >= profile.WidthLimit {
+				continue
+			}
+			p := profile
+			p.WidthLimit = candidate
+			p.Scale, _ = ffmpegargs.LimitScale(probe, candidate)
+			result = append(result, p)
+		}
+		return result, nil
 	}
 	if profile.Scale != "" {
 		parts := strings.Split(profile.Scale, ":")

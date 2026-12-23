@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -65,11 +66,17 @@ func TestBuildProfileKeepsSourceSettings(t *testing.T) {
 	}
 }
 
-func TestBuildProfileRejectsUnknownDimensionsWithLimit(t *testing.T) {
+func TestBuildProfileDefersUnknownDimensionsToFFmpeg(t *testing.T) {
 	t.Cleanup(op.Cache.ClearAll)
+	for _, key := range []string{conf.TranscodeOutputCodec, conf.TranscodeOutputBitrate,
+		conf.TranscodeOutputAudioCodec, conf.TranscodeOutputAudioBitrate, conf.TranscodeHWAccel,
+		conf.TranscodeRatePolicy, conf.TranscodePeakBitrate, conf.TranscodeBufferSize} {
+		op.Cache.SetSetting(key, &model.SettingItem{Key: key})
+	}
 	op.Cache.SetSetting(conf.TranscodeOutputResolution, &model.SettingItem{Key: conf.TranscodeOutputResolution, Value: "1920x1080"})
-	if _, err := BuildProfile(SourceProbe{}); err == nil {
-		t.Fatal("unknown source must not be enlarged to a fixed width")
+	profile, err := BuildProfile(SourceProbe{})
+	if err != nil || !strings.Contains(profile.Scale, "min(iw,1920)") {
+		t.Fatalf("unknown source must use a runtime width ceiling: %+v, %v", profile, err)
 	}
 }
 

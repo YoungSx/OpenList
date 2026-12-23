@@ -82,3 +82,24 @@ func TestRotatedCandidatesStartAtDisplayWidth(t *testing.T) {
 		t.Fatalf("rotation selected a width above the source display width: %+v, %v", candidates, err)
 	}
 }
+
+func TestUnprobedRateCandidatesPreserveConfiguredCeiling(t *testing.T) {
+	probe := ffmpegargs.SourceProbe{}
+	scale, err := ffmpegargs.LimitScale(probe, 854)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := ffmpegargs.Profile{WidthLimit: 854, Scale: scale, VideoBitrate: "4000k", RatePolicy: "downscale"}
+	candidates, err := Candidates(profile, probe)
+	if err != nil || len(candidates) != 4 {
+		t.Fatalf("unprobed input blocked rate selection: %v, %v", candidates, err)
+	}
+	for i, width := range []int{854, 640, 426, 320} {
+		want := profile
+		want.WidthLimit = width
+		want.Scale, _ = ffmpegargs.LimitScale(probe, width)
+		if candidates[i] != want {
+			t.Fatalf("rate candidate changed the configured budget: %+v; want %+v", candidates[i], want)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package ffmpegargs
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/transcode/v4l2m2m"
@@ -47,22 +48,54 @@ func TestLimitScale(t *testing.T) {
 	}
 }
 
-func TestLimitScaleRequiresDimensionsOnlyForFiniteLimits(t *testing.T) {
-	for _, probe := range []SourceProbe{
-		{}, {Width: 1280}, {Height: 720}, {Width: -1280, Height: 720},
-		{Width: 1, Height: 720}, {Width: 1280, Height: 1},
-	} {
-		if scale, err := LimitScale(probe, 1920); err == nil || scale != "" {
-			t.Errorf("finite limit accepted unusable dimensions %+v: %q, %v", probe, scale, err)
+func TestLimitScaleDefersUnknownDimensionsToFFmpeg(t *testing.T) {
+	for _, probe := range []SourceProbe{{}, {Width: 1280}, {Height: 720}} {
+		if scale, err := LimitScale(probe, 1920); err != nil || !strings.Contains(scale, "min(iw,1920)") {
+			t.Errorf("unknown geometry %+v blocked: %q, %v", probe, scale, err)
 		}
 		if scale, err := LimitScale(probe, 0); err != nil || scale != "" {
 			t.Errorf("source profile changed for %+v: %q, %v", probe, scale, err)
 		}
 	}
+	for _, probe := range []SourceProbe{{Width: 1, Height: 720}, {Width: 1280, Height: 1}} {
+		if scale, err := LimitScale(probe, 1920); err == nil || scale != "" {
+			t.Errorf("unusable source dimensions accepted: %q, %v", scale, err)
+		}
+	}
 	for _, limit := range []int{-1, 1} {
-		if scale, err := LimitScale(SourceProbe{Width: 1280, Height: 720}, limit); err == nil || scale != "" {
+		if scale, err := LimitScale(SourceProbe{}, limit); err == nil || scale != "" {
 			t.Errorf("invalid limit %d was accepted: %q, %v", limit, scale, err)
 		}
+	}
+}
+
+func TestUnprobedInputKeepsHardwareEncodingAndRatePolicy(t *testing.T) {
+	scale, err := LimitScale(SourceProbe{}, 1920)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps := v4l2m2m.Caps{Encode: map[string]v4l2m2m.Size{"H264": {Width: 1920, Height: 1088}},
+		EncodeBuffers: map[string]v4l2m2m.QueueBuffers{"H264": {Capture: 6, Output: 4}}}
+	profile := Profile{VideoCodec: "h264", HWAccel: "v4l2m2m", Scale: scale, VideoBitrate: "4000k", RatePolicy: "warn"}
+	args, err := Build("https://media.test/movie.mkv", SourceProbe{}, profile, 6, 0, 0, 0, "seg-%d.ts", "index.m3u8", caps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value(args, "-c:v") != "h264_v4l2m2m" || value(args, "-pix_fmt") != "nv12" || value(args, "-num_capture_buffers") != "6" || value(args, "-b:v") != "4000k" || slices.Contains(args, "-maxrate") {
+		t.Fatalf("hardware encoding or warn policy lost: %v", args)
+	}
+	if slices.Contains(args, "-r") {
+		t.Fatal("unprobed input was forced to a guessed frame rate")
+	}
+	profile.RatePolicy = "fail"
+	if _, err := Build("movie.mkv", SourceProbe{}, profile, 6, 0, 0, 0, "seg-%d.ts", "index.m3u8", caps); err == nil {
+		t.Fatal("unprobed input bypassed hardware rate-limit validation")
+	}
+	profile.RatePolicy = "warn"
+	profile.VideoCodec = "hevc"
+	args, err = Build("movie.mkv", SourceProbe{}, profile, 6, 0, 0, 0, "seg-%d.ts", "index.m3u8", caps)
+	if err != nil || value(args, "-c:v") != "libx265" {
+		t.Fatalf("unsupported hardware codec did not keep software fallback: %v, %v", args, err)
 	}
 }
 

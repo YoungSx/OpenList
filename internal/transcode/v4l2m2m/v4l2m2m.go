@@ -75,6 +75,27 @@ func (c Caps) Decoder(codec, pixFmt string, width, height int) string {
 // Encoder selects a codec only when the NV12 output fits the declared limits.
 // Unknown scale expressions fall back to software rather than guessing geometry.
 func (c Caps) Encoder(codec string, width, height int, scale string) string {
+	limit, name := c.encoder(codec)
+	if name == "" {
+		return ""
+	}
+	var ok bool
+	width, height, ok = OutputSize(width, height, scale)
+	if !ok || (limit.Width > 0 && width > int(limit.Width)) || (limit.Height > 0 && height > int(limit.Height)) {
+		return ""
+	}
+	return name
+}
+
+// EncoderForUnprobedInput preserves an explicitly requested hardware encoder
+// when source geometry is unavailable. FFmpeg and the device negotiate and
+// validate the real output size; known geometry still uses Encoder's checks.
+func (c Caps) EncoderForUnprobedInput(codec string) string {
+	_, name := c.encoder(codec)
+	return name
+}
+
+func (c Caps) encoder(codec string) (Size, string) {
 	var fourcc, name string
 	switch strings.ToLower(codec) {
 	case "h264", "":
@@ -82,17 +103,13 @@ func (c Caps) Encoder(codec string, width, height int, scale string) string {
 	case "hevc", "h265":
 		fourcc, name = "HEVC", "hevc_v4l2m2m"
 	default:
-		return ""
+		return Size{}, ""
 	}
 	limit, ok := c.Encode[fourcc]
 	if !ok {
-		return ""
+		return Size{}, ""
 	}
-	width, height, ok = OutputSize(width, height, scale)
-	if !ok || (limit.Width > 0 && width > int(limit.Width)) || (limit.Height > 0 && height > int(limit.Height)) {
-		return ""
-	}
-	return name
+	return limit, name
 }
 
 // OutputSize evaluates integer scales with FFmpeg's nearest-dimension rounding.

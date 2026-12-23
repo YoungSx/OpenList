@@ -87,8 +87,8 @@ func getExt(name string) string {
 	return name[i:]
 }
 
-// BuildProfile applies the configured width limit before sending a fixed Scale
-// to either the local runner or a remote worker. Portrait videos use the same
+// BuildProfile applies the configured width limit. Unknown source dimensions
+// are resolved by FFmpeg while transcoding. Portrait videos use the same
 // width limit; the setting is not a bounding box or a longest-edge limit.
 func BuildProfile(probe SourceProbe) (Profile, error) {
 	res := setting.GetStr(conf.TranscodeOutputResolution)
@@ -122,6 +122,7 @@ func BuildProfile(probe SourceProbe) (Profile, error) {
 		VideoCodec:   setting.GetStr(conf.TranscodeOutputCodec),
 		VideoBitrate: setting.GetStr(conf.TranscodeOutputBitrate),
 		Scale:        scale,
+		WidthLimit:   width,
 		AudioCodec:   setting.GetStr(conf.TranscodeOutputAudioCodec),
 		AudioBitrate: setting.GetStr(conf.TranscodeOutputAudioBitrate),
 		HWAccel:      setting.GetStr(conf.TranscodeHWAccel),

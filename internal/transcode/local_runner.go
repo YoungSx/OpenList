@@ -2,13 +2,9 @@ package transcode
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -242,7 +238,7 @@ func (r *LocalRunner) runJob(job *Job) {
 	profile = selected
 
 	// 【智能调度】如果探测到了视频总时长，启用 chunk 模式（按需分段并发转码）
-	// 否则回退到旧的"一次性整段"模式（兼容 ffprobe 失败的场景）
+	// 否则回退到旧的"一次性整段"模式（兼容未提供源时长的场景）
 	if job.Probe.Duration > 0 && r.mgr.Chunks != nil {
 		r.runJobByChunks(ctx, job, profile, outDir)
 		return
@@ -624,83 +620,4 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "...(truncated)"
-}
-
-// ProbeSource 调用 ffprobe 探测源文件
-func ProbeSource(url string) (SourceProbe, error) {
-	if !ValidSourceInput(url) {
-		return SourceProbe{}, fmt.Errorf("unsupported probe source")
-	}
-	probePath := setting.GetStr(conf.TranscodeFFprobePath, "ffprobe")
-	args := []string{
-		"-v", "error",
-		"-protocol_whitelist", ProtocolWhitelistFor(url),
-		"-show_entries", "format=duration,size,bit_rate:stream=codec_type,codec_name,bit_rate,width,height,pix_fmt,avg_frame_rate,r_frame_rate:stream_side_data=rotation:stream_tags=rotate",
-		"-of", "json",
-		url,
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, probePath, args...)
-	if runtime.GOOS == "windows" {
-		// no special handling
-	}
-	out, err := cmd.Output()
-	if err != nil {
-		return SourceProbe{}, err
-	}
-	var raw struct {
-		Format struct {
-			Duration string `json:"duration"`
-			Size     string `json:"size"`
-			BitRate  string `json:"bit_rate"`
-		} `json:"format"`
-		Streams []struct {
-			CodecType    string `json:"codec_type"`
-			CodecName    string `json:"codec_name"`
-			BitRate      string `json:"bit_rate"`
-			Width        int    `json:"width"`
-			Height       int    `json:"height"`
-			PixFmt       string `json:"pix_fmt"`
-			AvgFrameRate string `json:"avg_frame_rate"`
-			FrameRate    string `json:"r_frame_rate"`
-			SideData     []struct {
-				Rotation *float64 `json:"rotation"`
-			} `json:"side_data_list"`
-			Tags struct {
-				Rotate string `json:"rotate"`
-			} `json:"tags"`
-		} `json:"streams"`
-	}
-	if err := json.Unmarshal(out, &raw); err != nil {
-		return SourceProbe{}, err
-	}
-	p := SourceProbe{}
-	p.Duration, _ = strconv.ParseFloat(raw.Format.Duration, 64)
-	p.Size, _ = strconv.ParseInt(raw.Format.Size, 10, 64)
-	for _, s := range raw.Streams {
-		if s.CodecType == "video" && p.VideoCodec == "" {
-			p.VideoCodec = s.CodecName
-			p.Width = s.Width
-			p.Height = s.Height
-			p.Rotation, _ = strconv.Atoi(s.Tags.Rotate)
-			for _, data := range s.SideData {
-				if data.Rotation != nil {
-					p.Rotation = int(math.Round(*data.Rotation))
-					break
-				}
-			}
-			p.PixFmt = s.PixFmt
-			p.FrameRate = s.AvgFrameRate
-			if p.FrameRate == "" || p.FrameRate == "0/0" {
-				p.FrameRate = s.FrameRate
-			}
-			p.VideoBitrate, _ = strconv.ParseInt(s.BitRate, 10, 64)
-		}
-		if s.CodecType == "audio" && p.AudioCodec == "" {
-			p.AudioCodec = s.CodecName
-			p.AudioBitrate, _ = strconv.ParseInt(s.BitRate, 10, 64)
-		}
-	}
-	return p, nil
 }

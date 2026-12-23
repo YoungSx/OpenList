@@ -6,15 +6,23 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/transcode/v4l2m2m"
 )
 
-// LimitScale converts a width ceiling into a fixed worker-compatible scale.
+// LimitScale applies a width ceiling, deferring unknown geometry to FFmpeg.
 // A zero ceiling preserves the source profile, including odd source dimensions.
 func LimitScale(probe SourceProbe, maxWidth int) (string, error) {
 	if maxWidth == 0 {
 		return "", nil
 	}
 	sourceWidth, sourceHeight := probe.DisplaySize()
-	if maxWidth < 2 || sourceWidth < 2 || sourceHeight < 2 {
-		return "", fmt.Errorf("output resolution limit requires known source dimensions of at least 2x2")
+	if maxWidth < 2 {
+		return "", fmt.Errorf("output resolution limit must be at least 2 pixels")
+	}
+	if sourceWidth <= 0 || sourceHeight <= 0 {
+		// FFmpeg evaluates iw/ih after opening the input. Clamp both dimensions
+		// to the source and keep them even, without a separate source probe.
+		return fmt.Sprintf("'trunc(min(iw,%d)/2)*2':'min(trunc(ih/2)*2,max(2,round(ih*ow/iw/2)*2))'", maxWidth/2*2), nil
+	}
+	if sourceWidth < 2 || sourceHeight < 2 {
+		return "", fmt.Errorf("source dimensions must be at least 2x2")
 	}
 	if sourceWidth <= maxWidth && sourceWidth%2 == 0 && sourceHeight%2 == 0 {
 		return "", nil

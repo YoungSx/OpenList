@@ -10,7 +10,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/transcode/v4l2m2m"
 )
 
-// SourceProbe 源文件探测信息（由 ffprobe 得出）
+// SourceProbe 可选源文件信息；转码入口只提供存储中已有的文件大小。
 type SourceProbe struct {
 	Duration     float64 `json:"duration"`      // 秒
 	Size         int64   `json:"size"`          // 字节
@@ -40,6 +40,7 @@ type Profile struct {
 	VideoCodec   string `json:"video_codec"`           // h264 / hevc / av1
 	VideoBitrate string `json:"video_bitrate"`         // 例如 4000k
 	Scale        string `json:"scale"`                 // 例如 1920:-2
+	WidthLimit   int    `json:"width_limit,omitempty"` // Runtime width ceiling for unprobed inputs.
 	AudioCodec   string `json:"audio_codec"`           // aac / mp3 / opus / copy
 	AudioBitrate string `json:"audio_bitrate"`         // 例如 160k
 	HWAccel      string `json:"hwaccel"`               // worker 端如何选择硬件加速
@@ -110,7 +111,11 @@ func Build(source string, probe SourceProbe, profile Profile, segDur int, startT
 	vcodec := pickEncoder(profile.VideoCodec, hw)
 	// V4L2 M2M 编码器同样按设备声明来选，设备编不了该格式时回退软件编码
 	outputWidth, outputHeight := probe.DisplaySize()
-	if enc := v4l2.Encoder(profile.VideoCodec, outputWidth, outputHeight, profile.Scale); enc != "" {
+	enc := v4l2.Encoder(profile.VideoCodec, outputWidth, outputHeight, profile.Scale)
+	if enc == "" && hw == "v4l2m2m" && (outputWidth <= 0 || outputHeight <= 0) {
+		enc = v4l2.EncoderForUnprobedInput(profile.VideoCodec)
+	}
+	if enc != "" {
 		vcodec = enc
 	}
 	if peak > 0 && strings.HasSuffix(vcodec, "_v4l2m2m") &&
@@ -209,7 +214,10 @@ func Build(source string, probe SourceProbe, profile Profile, segDur int, startT
 	}
 	// CFR gives the encoder's rate budget and segment GOP the same media clock.
 	fps, rate := outputFrameRate(probe.FrameRate)
-	args = append(args, "-r", rate, "-fps_mode", "cfr")
+	if probe.FrameRate != "" {
+		args = append(args, "-r", rate)
+	}
+	args = append(args, "-fps_mode", "cfr")
 	gop := int(math.Ceil(fps * float64(segDur)))
 	args = append(args,
 		"-g", strconv.Itoa(gop),

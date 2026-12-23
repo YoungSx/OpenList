@@ -63,7 +63,7 @@ browser lifecycle or sustained stability acceptance. FFmpeg remains unmodified.
 ## HLS and rate policy
 
 Local and standalone workers share arguments and source/profile types. They keep
-rational source rates as CFR (valid range1–240; unknown uses30/1), align GOP/keyframes
+rational source rates as CFR (valid range1–240; absent rates are resolved by FFmpeg), align GOP/keyframes
 to segments, use actual playlist durations and preserve sought timestamps.
 Audio `copy` becomes AAC; subtitle/data streams are excluded. Hardware encoders
 receive NV12 without software preset/High-profile options. The master omits
@@ -98,26 +98,30 @@ bounded preparation and disposes replaced HLS instances.
 ## Output resolution limit / 输出分辨率上限
 
 `transcode_output_resolution` caps the displayed width, including FFmpeg's
-90°/270° autorotation. It keeps a smaller even-sized source unchanged and only
-scales wider sources down, preserving aspect ratio with `-2` height rounding.
-The height in the setting's label is not a separate bound: a portrait video
-can remain taller than it. This preserves the existing width-based presets.
-Odd dimensions are rounded down to even values as needed for encoding; `source`
-keeps its previous behavior, including odd dimensions. A finite limit requires
-a successful dimension probe; unknown dimensions produce an error before scheduling.
+90°/270° autorotation. Smaller sources are not enlarged; wider sources scale
+proportionally, with even output dimensions. The height in the preset label
+is not a separate bound, so portrait video may remain taller than it.
+`source` preserves the previous unscaled behavior.
 
-Profiles retain fixed `Scale` values for local and standalone workers. VAAPI/QSV
-receive numeric filter sizes, and V4L2 encoder admission uses the same nearest
-dimension rounding as FFmpeg. Rate-policy candidate order and the shared
-runtime's exact-ratio checks remain intact. Rotated inputs use ordinary FFmpeg
-because the shared producer does not implement autorotation. Thumbnail scaling
-is independent of this setting.
+Playback starts from storage size and extension settings without running
+ffprobe. Codec/bitrate filters need optional source metadata and do not block
+unprobed playback. FFmpeg resolves unknown geometry in the scale filter while
+transcoding; the playlist grows until completion when duration is unknown.
+Known metadata still uses the existing geometry and capability checks.
 
-中文：该设置按显示宽度限制，包括旋转元数据；竖屏不以长边或高度为上限。
-上限内的偶数源不缩放，超过上限才等比缩小；奇数尺寸必要时向下对齐偶数，
-`source` 保持原行为。有限上限需要已知源尺寸，探测失败时不提交任务。
-VAAPI/QSV 使用数值尺寸，V4L2 按实际输出尺寸检查能力；码率降档、共享路径
-精确比例检查和缩略图路径保持原规则，旋转源使用普通 FFmpeg。
+Explicit V4L2 hardware encoding remains selected when the device declares the
+output codec, with real geometry negotiated by FFmpeg and the device. Unknown
+source codec/pixel format retains the existing software decoding fallback.
+Rate-policy output trials, budgets and candidate order are preserved, and can
+resolve unknown geometry without a separate source probe. Thumbnail hardware
+acceleration and scaling remain independent of the output resolution setting.
+
+中文：转码入口不再运行 ffprobe，按文件大小、后缀和输出设置直接开始转码。
+源编码、码率未知时不阻止任务；分辨率上限由 FFmpeg 在转码时计算，不放大小源，
+保持宽度上限和偶数尺寸。未知时长使用逐步增长的播放列表，结束后变为完整列表。
+V4L2 硬件编码按设备支持的编码选择，实际尺寸由 FFmpeg 与设备协商；源编码与
+像素格式未知时保留软解回退。码率策略的预算、候选顺序与输出验证保持原规则，
+无需额外探源；缩略图硬件加速与缩放不受影响。
 
 ## Current image and limits
 

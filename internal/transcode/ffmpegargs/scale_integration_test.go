@@ -63,7 +63,8 @@ func TestResolutionLimitProducesExpectedFFmpegOutput(t *testing.T) {
 				}
 			}
 			probe := SourceProbe{Width: tc.width, Height: tc.height, FrameRate: "10/1", Rotation: tc.rotation}
-			scale, err := LimitScale(probe, tc.limit)
+			// Deliberately omit source dimensions: only FFmpeg opens the input.
+			scale, err := LimitScale(SourceProbe{}, tc.limit)
 			if err != nil {
 				t.Fatal(err)
 			}
