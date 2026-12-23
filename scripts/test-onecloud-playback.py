@@ -149,7 +149,8 @@ def check_playback(container, directory, chromium):
     values = {
         "media_enabled": "true", "transcode_enabled": "true", "transcode_min_size_gb": "0",
         "transcode_min_bitrate_mbps": "0", "transcode_source_codecs": "h264",
-        "transcode_source_extensions": "mp4", "transcode_output_resolution": "source",
+        "transcode_source_extensions": "mp4", "transcode_output_resolution": "1920x1080",
+        "transcode_ffprobe_path": "/state/reject-ffprobe",
         "transcode_output_bitrate": "600k", "transcode_segment_duration": "2",
         "transcode_chunk_duration_sec": "4", "transcode_chunk_prefetch": "false",
         "transcode_hwaccel": "none", "transcode_cache_path": "/state/transcode",
@@ -162,12 +163,19 @@ def check_playback(container, directory, chromium):
     api("/api/admin/storage/create", {"mount_path": "/acceptance", "driver": "Local",
                                     "addition": json.dumps({"root_folder_path": "/fixtures"})})
     job = api("/api/fs/transcode/play", {"path": "/acceptance/sample.mp4"})
-    assert job["transcode"] and job["profile"] == "source"
+    assert job["transcode"] and job["profile"] == "1080p"
     master = job["master_url"]
     assert urlsplit(master).netloc == urlsplit(base).netloc
     child, = playlist_urls(fetch(master))
     playlist = urljoin(master, child)
     manifest = fetch(playlist)
+    # With no source probe, the EVENT playlist grows until FFmpeg completes.
+    deadline = time.monotonic() + 60
+    while b"#EXT-X-ENDLIST" not in manifest:
+        assert time.monotonic() < deadline, "whole-file HLS did not complete"
+        time.sleep(.5)
+        manifest = fetch(playlist)
+    assert not (directory / "state" / "ffprobe-called").exists(), "playback ran ffprobe"
     urls = [urljoin(playlist, segment) for segment in playlist_urls(manifest)]
     durations = [float(line.split(":", 1)[1].split(",")[0])
                  for line in manifest.decode().splitlines() if line.startswith("#EXTINF:")]
@@ -180,8 +188,6 @@ def check_playback(container, directory, chromium):
     request = {"path": "/acceptance/cancel.mp4"}
     cancelled = api("/api/fs/transcode/play", request)
     cancel_master = cancelled["master_url"]
-    cancel_child, = playlist_urls(fetch(cancel_master))
-    fetch(urljoin(cancel_master, cancel_child))
     api("/api/admin/transcode/cancel", {"job_id": cancelled["job_id"]})
     status = json.loads(fetch(urljoin(cancel_master, "status")))
     assert status["status"] == "cancelled"
@@ -205,6 +211,9 @@ def main(image, chromium):
         state, media = directory / "state", directory / "media"
         state.mkdir()
         media.mkdir()
+        reject_probe = state / "reject-ffprobe"
+        reject_probe.write_text("#!/bin/sh\ntouch /state/ffprobe-called\nkill -KILL $$\n")
+        reject_probe.chmod(0o755)
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
                         "testsrc2=size=320x180:rate=25", "-f", "lavfi", "-i",
                         "sine=frequency=997:sample_rate=48000", "-t", "11.28",
