@@ -126,6 +126,8 @@ func TestMesonSharedAdmissionAndFallbackScope(t *testing.T) {
 	}{
 		{"remote", func(j *Job, _ *Profile) { j.SourceURL = "https://example.invalid/movie.mp4" }},
 		{"unknown duration", func(j *Job, _ *Profile) { j.Probe.Duration = 0 }},
+		{"unknown pixel format", func(j *Job, _ *Profile) { j.Probe.PixFmt = "" }},
+		{"unknown pixel format value", func(j *Job, _ *Profile) { j.Probe.PixFmt = "unknown" }},
 		{"unsupported audio", func(j *Job, _ *Profile) { j.Probe.AudioCodec = "ac3" }},
 		{"unsupported video", func(j *Job, _ *Profile) { j.Probe.VideoCodec = "vp9" }},
 		{"software", func(_ *Job, p *Profile) { p.HWAccel = "none" }},
