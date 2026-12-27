@@ -141,9 +141,10 @@ func TranscodePlay(c *gin.Context) {
 	job.Probe = transcode.SourceProbe{Size: obj.GetSize()}
 	// The shared Meson8b producer admits a source only with its real metadata,
 	// and that producer, not FFmpeg, owns the hardware decoders. Probe a local
-	// file only when the shared path is active; all other sessions stay
-	// unprobed so remote sources never delay playback here.
-	if transcode.SharedCaptureEnabled() && isLocal &&
+	// file only when shared mode is explicitly enabled; ordinary sessions and
+	// hosts without the codec modules stay unprobed so playback never depends
+	// on an ffprobe round trip here.
+	if transcode.SharedCaptureRequested() && isLocal &&
 		setting.GetStr(conf.TranscodeRunMode, "local") == "local" {
 
 		if probe, perr := transcode.ProbeSource(localFile); perr == nil {

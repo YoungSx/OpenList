@@ -40,6 +40,20 @@ func SharedCaptureEnabled() bool {
 	return v4l2m2m.SharedCaptureActive()
 }
 
+// SharedCaptureRequested reports only the operator's explicit opt-in. It makes
+// no device-dependent decision, so callers that must not touch the decoder
+// without that opt-in can use it alone.
+func SharedCaptureRequested() bool {
+	value := os.Getenv("OPENLIST_MESON8B_SHARED")
+	if value == "" || value == "false" || value == "0" {
+		return false
+	}
+	if enabled, err := strconv.ParseBool(value); err == nil {
+		return enabled
+	}
+	return false
+}
+
 // limitedBuffer 是一个有容量上限的 io.Writer，超出 maxSize 后静默丢弃。
 // 用于捕获 ffmpeg stderr，防止异常文件导致无限内存增长。
 type limitedBuffer struct {
