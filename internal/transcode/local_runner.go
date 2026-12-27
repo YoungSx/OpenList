@@ -28,6 +28,18 @@ func hardwareSession(_ *Job, profile Profile) bool {
 	return strings.EqualFold(profile.HWAccel, string(HWV4L2M2M))
 }
 
+// sharedCaptureEnabled reports whether the Meson8b shared producer is opted in
+// and the decoder exposes the fixed contiguous CAPTURE configuration it needs.
+func SharedCaptureEnabled() bool {
+	if value := os.Getenv("OPENLIST_MESON8B_SHARED"); value != "" {
+		enabled, err := strconv.ParseBool(value)
+		if err != nil || !enabled {
+			return false
+		}
+	}
+	return v4l2m2m.SharedCaptureActive()
+}
+
 // limitedBuffer 是一个有容量上限的 io.Writer，超出 maxSize 后静默丢弃。
 // 用于捕获 ffmpeg stderr，防止异常文件导致无限内存增长。
 type limitedBuffer struct {

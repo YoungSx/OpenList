@@ -55,11 +55,8 @@ func runLocalTranscode(ctx context.Context, job *Job, profile Profile, start, du
 }
 
 func mesonSharedArgs(job *Job, profile Profile, start, duration float64, ffmpegPath string, args []string) []string {
-	if value := os.Getenv("OPENLIST_MESON8B_SHARED"); value != "" {
-		enabled, err := strconv.ParseBool(value)
-		if err != nil || !enabled {
-			return nil
-		}
+	if !SharedCaptureEnabled() {
+		return nil
 	}
 	if !hardwareSession(job, profile) || job.Probe.Rotation%360 != 0 || start != 0 || !filepath.IsAbs(job.SourceURL) ||
 		!strings.EqualFold(filepath.Ext(job.SourceURL), ".mp4") ||
