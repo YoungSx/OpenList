@@ -317,7 +317,18 @@ func sharedDirectAudioArgs(args []string, source string, manifest *sharedAudioMa
 	if err != nil {
 		return nil, err
 	}
-	consumer = append(consumer, "-protocol_whitelist", "file", "-itsoffset", offset.FloatString(6), "-i", source,
+	origin, err := sharedAudioTime(manifest.VideoOrigin)
+	if err != nil {
+		return nil, err
+	}
+	consumer = append(consumer, "-protocol_whitelist", "file")
+	// Admission verified the MP4 parameters and identity. A zero format start
+	// needs no stream-info probe; a nonzero start still needs FFmpeg's timeline
+	// normalization before applying the admitted audio offset.
+	if new(big.Rat).Add(origin, offset).Sign() == 0 {
+		consumer = append(consumer, "-nofind_stream_info")
+	}
+	consumer = append(consumer, "-itsoffset", offset.FloatString(6), "-i", source,
 		"-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy")
 	options := []string{"f=hls"}
 	playlist := ""

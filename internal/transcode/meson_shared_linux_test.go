@@ -1103,47 +1103,83 @@ func TestSharedDirectAudioRetainsAudioLeadingVideo(t *testing.T) {
 	if err != nil {
 		t.Skip("requires host FFmpeg")
 	}
-	dir := t.TempDir()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	source, input := filepath.Join(dir, "audio-leads.mp4"), filepath.Join(dir, "video.ts")
-	generate := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=30:duration=0.8", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=1", "-filter:v", "setpts=PTS+0.2/TB", "-copyts", "-c:v", "libx264", "-threads", "1", "-bf", "0", "-g", "6", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-avoid_negative_ts", "disabled", source)
-	if out, err := generate.CombinedOutput(); err != nil {
-		t.Fatalf("source:%v%s", err, out)
-	}
-	if out, err := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-i", source, "-map", "0:v:0", "-c", "copy", "-f", "mpegts", input).CombinedOutput(); err != nil {
-		t.Fatalf("mux:%v%s", err, out)
-	}
-	manifest, err := parseSharedAudio([]byte(strings.TrimPrefix(sourceAudioMarker(t, source), sharedAudioMarker)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if manifest.EffectiveStart != "-1/5" || manifest.InputOffset != "-1/5" {
-		t.Fatalf("leading audio contract:%+v", manifest)
-	}
-	args, err := ffmpegargs.Build(source, SourceProbe{VideoCodec: "h264", AudioCodec: "aac", Width: 96, Height: 64, FrameRate: "30/1"}, Profile{VideoCodec: "h264", AudioCodec: "aac", HWAccel: "v4l2m2m"}, 1, 0, 0, 0, filepath.Join(dir, "seg-%d.ts"), filepath.Join(dir, "playlist.m3u8"), v4l2m2m.Caps{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	consumer, err := sharedDirectAudioArgs(sharedConsumerArgs(args, false), source, manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := os.Open(input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	command := exec.CommandContext(ctx, ffmpeg, consumer...)
-	command.Stdin = f
-	var packets, stderr bytes.Buffer
-	command.Stdout = &packets
-	command.Stderr = &stderr
-	if err := command.Run(); err != nil {
-		t.Fatalf("direct audio:%v%s", err, stderr.String())
-	}
-	if count, err := countSharedPackets(&packets, "30/1", manifest); err != nil || count != 24 {
-		t.Fatalf("audio leading clock count=%d err=%v", count, err)
+	for _, origin := range []string{"0", "2"} {
+		t.Run(origin, func(t *testing.T) {
+
+			dir := t.TempDir()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			source, input := filepath.Join(dir, "audio-leads.mp4"), filepath.Join(dir, "video.ts")
+			generate := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=30:duration=0.8", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=1", "-filter:v", "setpts=PTS+0.2/TB", "-copyts", "-c:v", "libx264", "-threads", "1", "-bf", "0", "-g", "6", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-avoid_negative_ts", "disabled", "-output_ts_offset", origin, source)
+			if out, err := generate.CombinedOutput(); err != nil {
+				t.Fatalf("source:%v%s", err, out)
+			}
+			if out, err := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-i", source, "-map", "0:v:0", "-c", "copy", "-f", "mpegts", input).CombinedOutput(); err != nil {
+				t.Fatalf("mux:%v%s", err, out)
+			}
+			manifest, err := parseSharedAudio([]byte(strings.TrimPrefix(sourceAudioMarker(t, source), sharedAudioMarker)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if origin == "0" && (manifest.EffectiveStart != "-1/5" || manifest.InputOffset != "-1/5") {
+				t.Fatalf("leading audio contract:%+v", manifest)
+			}
+			if origin != "0" {
+				videoOrigin, err := sharedAudioTime(manifest.VideoOrigin)
+				if err != nil || videoOrigin.Cmp(big.NewRat(2, 1)) < 0 {
+					t.Fatalf("nonzero video origin: %s %v", manifest.VideoOrigin, err)
+				}
+				start, err := sharedAudioTime(manifest.EffectiveStart)
+				if err != nil || start.Sign() >= 0 {
+					t.Fatalf("audio must lead video: %s %v", manifest.EffectiveStart, err)
+				}
+			}
+			args, err := ffmpegargs.Build(source, SourceProbe{VideoCodec: "h264", AudioCodec: "aac", Width: 96, Height: 64, FrameRate: "30/1"}, Profile{VideoCodec: "h264", AudioCodec: "aac", HWAccel: "v4l2m2m"}, 1, 0, 0, 0, filepath.Join(dir, "seg-%d.ts"), filepath.Join(dir, "playlist.m3u8"), v4l2m2m.Caps{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			consumer, err := sharedDirectAudioArgs(sharedConsumerArgs(args, false), source, manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Open(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			command := exec.CommandContext(ctx, ffmpeg, consumer...)
+			command.Stdin = f
+			var packets, stderr bytes.Buffer
+			command.Stdout = &packets
+			command.Stderr = &stderr
+			if err := command.Run(); err != nil {
+				t.Fatalf("direct audio:%v%s", err, stderr.String())
+			}
+			// Removing only the probe optimization must retain every encoded packet
+			// and timestamp, including audio that starts before a nonzero video origin.
+			baselineArgs := make([]string, 0, len(consumer))
+			for _, arg := range consumer {
+				if arg != "-nofind_stream_info" {
+					baselineArgs = append(baselineArgs, arg)
+				}
+			}
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				t.Fatal(err)
+			}
+			baseline := exec.CommandContext(ctx, ffmpeg, baselineArgs...)
+			baseline.Stdin = f
+			var original, baselineStderr bytes.Buffer
+			baseline.Stdout, baseline.Stderr = &original, &baselineStderr
+			if err := baseline.Run(); err != nil {
+				t.Fatalf("baseline audio:%v%s", err, baselineStderr.String())
+			}
+			if !bytes.Equal(packets.Bytes(), original.Bytes()) {
+				t.Fatalf("probe optimization changed encoded packets or timestamps")
+			}
+			if count, err := countSharedPackets(&packets, "30/1", manifest); err != nil || count != 24 {
+				t.Fatalf("audio leading clock count=%d err=%v", count, err)
+			}
+		})
 	}
 }
 
