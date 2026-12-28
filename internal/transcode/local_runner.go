@@ -470,17 +470,13 @@ func (r *LocalRunner) scanAndPublish(job *Job, profile Profile, dir string, fina
 		}
 	}
 
-	// ffmpeg 在写入 .ts 时是边写边写,稳妥起见仅登记除最后一片以外的切片(最后一片可能未写完)
-	limit := len(segs)
-	if !finalScan && limit > 0 {
-		limit--
-	}
+	// Local FFmpeg uses hls_flags=temp_file: active segments end in .ts.tmp.
+	// Every .ts discovered above is complete, including the newest segment.
 	defaultDur := float64(job.Output.SegmentDuration)
 	if defaultDur <= 0 {
 		defaultDur = 6
 	}
-	for i := 0; i < limit; i++ {
-		s := segs[i]
+	for _, s := range segs {
 		jc.mu.RLock()
 		_, exists := jc.segments[s.seq]
 		jc.mu.RUnlock()
