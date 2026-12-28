@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -215,7 +214,15 @@ func sharedRational(value string) (*big.Rat, error) {
 	return new(big.Rat).SetFrac64(int64(numerator), int64(denominator)), nil
 }
 
-func verifySharedAudioSource(path, expected string) error {
+const sharedSourceChecksum = `import hashlib,os
+h=hashlib.sha256()
+with os.fdopen(3,'rb') as source:
+    for block in iter(lambda:source.read(1024*1024),b''):
+        h.update(block)
+print(h.hexdigest())
+`
+
+func verifySharedAudioSource(ctx context.Context, path, expected string) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("shared audio source: %w", err)
@@ -225,11 +232,25 @@ func verifySharedAudioSource(path, expected string) error {
 	if err != nil || !info.Mode().IsRegular() {
 		return fmt.Errorf("shared audio source is not a regular file")
 	}
-	digest := sha256.New()
-	if _, err := io.Copy(digest, file); err != nil {
+	// The shared producer already requires Python. Its native SHA-256 avoids
+	// ARMv7's slower Go fallback while retaining a complete independent read.
+	// Pass the opened regular file, so the worker never reopens a mutable path.
+	checksum := exec.CommandContext(ctx, "python3", "-c", sharedSourceChecksum)
+	checksum.ExtraFiles = []*os.File{file}
+	checksum.WaitDelay = 2 * time.Second
+	output, err := checksum.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		return fmt.Errorf("shared audio source checksum: %w", err)
 	}
-	if hex.EncodeToString(digest.Sum(nil)) != expected {
+	digest := strings.TrimSpace(string(output))
+	decoded, err := hex.DecodeString(digest)
+	if err != nil || len(decoded) != 32 {
+		return fmt.Errorf("invalid shared audio source checksum")
+	}
+	if digest != expected {
 		return fmt.Errorf("shared audio source changed after admission")
 	}
 	return nil
@@ -957,7 +978,7 @@ func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []
 			return true, fmt.Errorf("shared audio source is missing")
 		}
 		source := audioSource[0].path
-		if err = verifySharedAudioSource(source, expectedAudio.SourceSHA256); err != nil {
+		if err = verifySharedAudioSource(ctx, source, expectedAudio.SourceSHA256); err != nil {
 			if processErr := finishProducer(); pendingSharedCleanup(processErr) != nil {
 				return true, processErr
 			}
@@ -1059,7 +1080,7 @@ func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []
 		if err := verifySharedAudioHLS([]string{audioPlaylist}); err != nil {
 			return true, err
 		}
-		if err := verifySharedAudioSource(audioSource[0].path, expectedAudio.SourceSHA256); err != nil {
+		if err := verifySharedAudioSource(ctx, audioSource[0].path, expectedAudio.SourceSHA256); err != nil {
 			return true, err
 		}
 	}

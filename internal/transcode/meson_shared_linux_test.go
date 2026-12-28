@@ -5,6 +5,7 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1093,6 +1094,55 @@ func TestSharedEncodedAudioChecksSourceSamplesAndClock(t *testing.T) {
 			}
 			if _, err := countSharedPackets(strings.NewReader(strings.Join(rows, "\n")), "30/1", manifest); err == nil {
 				t.Fatal("wrong AAC clock passed")
+			}
+		})
+	}
+}
+
+func TestSharedSourceChecksumReadsEveryByteFromTheOpenedFile(t *testing.T) {
+	for _, size := range []int{0, 1, 63, 64, 65, 1024*1024 + 17} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			data := make([]byte, size)
+			for i := range data {
+				data[i] = byte(i % 251)
+			}
+			path := filepath.Join(t.TempDir(), "source ' with spaces.mp4")
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			expected := fmt.Sprintf("%x", sha256.Sum256(data))
+			if err := verifySharedAudioSource(context.Background(), path, expected); err != nil {
+				t.Fatal(err)
+			}
+			if err := verifySharedAudioSource(context.Background(), path, strings.Repeat("0", 64)); err == nil {
+				t.Fatal("changed source digest passed")
+			}
+		})
+	}
+}
+
+func TestSharedSourceChecksumCancelsAndRejectsWorkerFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "source.mp4")
+	if err := os.WriteFile(path, []byte("source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, program := range []string{"#!/bin/sh\nprintf invalid", "#!/bin/sh\nexit 1", "#!/bin/sh\nexec sleep 30"} {
+		t.Run(program, func(t *testing.T) {
+			worker := filepath.Join(t.TempDir(), "python3")
+			if err := os.WriteFile(worker, []byte(program), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", filepath.Dir(worker)+string(os.PathListSeparator)+os.Getenv("PATH"))
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			err := verifySharedAudioSource(ctx, path, strings.Repeat("0", 64))
+			if err == nil || time.Since(started) > time.Second {
+				t.Fatalf("worker failure was not bounded: %v", err)
+			}
+			if strings.Contains(program, "sleep") && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("cancellation was lost: %v", err)
 			}
 		})
 	}
