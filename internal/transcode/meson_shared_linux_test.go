@@ -205,6 +205,101 @@ func TestSharedConsumerKeepsAudioHLSAndDropsRawVideoWork(t *testing.T) {
 	}
 }
 
+func TestSharedVideoProbePublishesBeforeProducerEOF(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("requires host FFmpeg")
+	}
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("requires host ffprobe")
+	}
+	dir := t.TempDir()
+	source := filepath.Join(dir, "producer.ts")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	generate := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+		"testsrc2=size=96x64:rate=30", "-frames:v", "48", "-c:v", "libx264", "-threads", "1",
+		"-bf", "0", "-g", "12", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-f", "mpegts", source)
+	if out, err := generate.CombinedOutput(); err != nil {
+		t.Fatalf("generate producer: %v: %s", err, out)
+	}
+	probe := exec.CommandContext(ctx, ffprobe, "-v", "error", "-select_streams", "v:0", "-show_packets",
+		"-show_entries", "packet=pos", "-of", "json", source)
+	packetData, err := probe.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var positions struct {
+		Packets []struct{ Pos string } `json:"packets"`
+	}
+	if err := json.Unmarshal(packetData, &positions); err != nil || len(positions.Packets) != 48 {
+		t.Fatalf("producer packets: %v: %s", err, packetData)
+	}
+	split, err := strconv.Atoi(positions.Packets[18].Pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	defer writer.Close()
+	args := []string{"-i", "original.mp4", "-hls_time", "0.4", "-hls_list_size", "0",
+		"-hls_flags", "independent_segments+temp_file", "-hls_segment_filename", filepath.Join(dir, "seg-%d.ts"),
+		filepath.Join(dir, "index.m3u8")}
+	consumer := exec.CommandContext(ctx, ffmpeg, sharedConsumerArgs(args, false)...)
+	consumer.Stdin = input
+	var output, diagnostics bytes.Buffer
+	consumer.Stdout, consumer.Stderr = &output, &diagnostics
+	if err := consumer.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	defer func() {
+		cancel()
+		if !waited {
+			_ = consumer.Wait()
+		}
+	}()
+	if _, err := writer.Write(data[:split]); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		if info, err := os.Stat(filepath.Join(dir, "seg-0.ts")); err == nil && info.Size() > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first sealed HLS segment waited for producer EOF")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := writer.Write(data[split:]); err != nil {
+		t.Fatal(err)
+	}
+	writer.Close()
+	err = consumer.Wait()
+	waited = true
+	if err != nil {
+		t.Fatalf("consumer: %v: %s", err, diagnostics.String())
+	}
+	var packets int
+	for _, line := range strings.Split(output.String(), "\n") {
+		if line != "" && !strings.HasPrefix(line, "#") {
+			packets++
+		}
+	}
+	if packets != 48 {
+		t.Fatalf("consumer emitted %d of 48 pictures", packets)
+	}
+}
+
 func pythonProgram(t *testing.T, dir, name, source string) string {
 	t.Helper()
 	if _, err := exec.LookPath("python3"); err != nil {

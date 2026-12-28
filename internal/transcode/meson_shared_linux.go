@@ -174,8 +174,14 @@ func sharedConsumerArgs(args []string, audio bool) []string {
 	if input < 0 || input+1 >= len(args) {
 		return nil
 	}
-	consumer := []string{"-y", "-loglevel", "warning", "-nostdin", "-protocol_whitelist", "pipe",
-		"-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-c:v", "copy"}
+	consumer := []string{"-y", "-loglevel", "warning", "-nostdin", "-protocol_whitelist", "pipe"}
+	if !audio {
+		// The admitted producer emits H.264 with SPS/PPS and a verified frame
+		// clock. Avoid buffering extra pictures to infer its rate before HLS
+		// can publish a short first segment. Original-source AAC uses input 1.
+		consumer = append(consumer, "-analyzeduration", "100000", "-probesize", "131072", "-fpsprobesize", "0")
+	}
+	consumer = append(consumer, "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-c:v", "copy")
 	if audio {
 		// Source admission promised AAC. Losing that stream is an error, not
 		// a successful silent transcode; a source without audio stays silent.
