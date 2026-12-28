@@ -1148,6 +1148,38 @@ func TestSharedSourceChecksumCancelsAndRejectsWorkerFailure(t *testing.T) {
 	}
 }
 
+func TestSharedSourceIdentityRejectsSameBytesAfterRewriteOrReplacement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "source.mp4")
+	if err := os.WriteFile(path, []byte("source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := hashSharedAudioSource(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := os.Stat(path)
+	if err != nil || !sameSharedSource(digest.state, state) {
+		t.Fatalf("unchanged source rejected: %v", err)
+	}
+	for _, replace := range []bool{false, true} {
+		if replace {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(path, []byte("source"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, digest.state.ModTime(), digest.state.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		state, err = os.Stat(path)
+		if err != nil || sameSharedSource(digest.state, state) {
+			t.Fatalf("changed identity accepted replace=%v: %v", replace, err)
+		}
+	}
+}
+
 func TestSharedDirectAudioRetainsAudioLeadingVideo(t *testing.T) {
 	ffmpeg, err := exec.LookPath("ffmpeg")
 	if err != nil {

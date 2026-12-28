@@ -222,15 +222,30 @@ with os.fdopen(3,'rb') as source:
 print(h.hexdigest())
 `
 
-func verifySharedAudioSource(ctx context.Context, path, expected string) error {
+type sharedSourceDigest struct {
+	value string
+	state os.FileInfo
+}
+
+func sameSharedSource(before, after os.FileInfo) bool {
+	if before == nil || after == nil || !os.SameFile(before, after) ||
+		before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return false
+	}
+	a, aOK := before.Sys().(*syscall.Stat_t)
+	b, bOK := after.Sys().(*syscall.Stat_t)
+	return aOK && bOK && a.Ctim == b.Ctim
+}
+
+func hashSharedAudioSource(ctx context.Context, path string) (*sharedSourceDigest, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("shared audio source: %w", err)
+		return nil, fmt.Errorf("shared audio source: %w", err)
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		return fmt.Errorf("shared audio source is not a regular file")
+		return nil, fmt.Errorf("shared audio source is not a regular file")
 	}
 	// The shared producer already requires Python. Its native SHA-256 avoids
 	// ARMv7's slower Go fallback while retaining a complete independent read.
@@ -243,14 +258,26 @@ func verifySharedAudioSource(ctx context.Context, path, expected string) error {
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
-		return fmt.Errorf("shared audio source checksum: %w", err)
+		return nil, fmt.Errorf("shared audio source checksum: %w", err)
 	}
 	digest := strings.TrimSpace(string(output))
 	decoded, err := hex.DecodeString(digest)
 	if err != nil || len(decoded) != 32 {
-		return fmt.Errorf("invalid shared audio source checksum")
+		return nil, fmt.Errorf("invalid shared audio source checksum")
 	}
-	if digest != expected {
+	after, err := file.Stat()
+	if err != nil || !sameSharedSource(info, after) {
+		return nil, fmt.Errorf("shared audio source changed during checksum")
+	}
+	return &sharedSourceDigest{value: digest, state: after}, nil
+}
+
+func verifySharedAudioSource(ctx context.Context, path, expected string) error {
+	digest, err := hashSharedAudioSource(ctx, path)
+	if err != nil {
+		return err
+	}
+	if digest.value != expected {
 		return fmt.Errorf("shared audio source changed after admission")
 	}
 	return nil
@@ -872,6 +899,14 @@ func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []
 	defer stderrWrite.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// Complete the independent source read before any hardware allocation.
+	// Admission later binds this digest to the producer's manifest and file
+	// identity; the complete source is read again after both clients finish.
+	var sourceDigest *sharedSourceDigest
+	var sourceErr error
+	if len(audioSource) == 1 && audioSource[0].required {
+		sourceDigest, sourceErr = hashSharedAudioSource(ctx, audioSource[0].path)
+	}
 	if stderr == nil {
 		stderr = io.Discard
 	}
@@ -978,7 +1013,13 @@ func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []
 			return true, fmt.Errorf("shared audio source is missing")
 		}
 		source := audioSource[0].path
-		if err = verifySharedAudioSource(ctx, source, expectedAudio.SourceSHA256); err != nil {
+		state, statErr := os.Stat(source)
+		err = sourceErr
+		if err == nil && (statErr != nil || sourceDigest == nil ||
+			sourceDigest.value != expectedAudio.SourceSHA256 || !sameSharedSource(sourceDigest.state, state)) {
+			err = fmt.Errorf("shared audio source changed after admission")
+		}
+		if err != nil {
 			if processErr := finishProducer(); pendingSharedCleanup(processErr) != nil {
 				return true, processErr
 			}
