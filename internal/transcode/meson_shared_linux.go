@@ -33,7 +33,7 @@ import (
 const sharedReady = "MESON8B_SHARED_READY"
 
 var sharedDeviceCaps = func() v4l2m2m.Caps {
-	if !v4l2m2m.SharedCaptureActive() {
+	if !v4l2m2m.SharedCaptureAvailable() {
 		return v4l2m2m.Caps{}
 	}
 	return v4l2m2m.Detect()

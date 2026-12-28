@@ -30,6 +30,9 @@ import (
 
 func sharedTestInputs(t *testing.T) (*Job, Profile, []string) {
 	t.Helper()
+	previousAvailable := sharedCaptureAvailable
+	sharedCaptureAvailable = func() bool { return true }
+	t.Cleanup(func() { sharedCaptureAvailable = previousAvailable })
 	caps := v4l2m2m.Caps{
 		Decode:        map[string]v4l2m2m.Size{"H264": {Width: 1920, Height: 1088}, "HEVC": {Width: 1920, Height: 1088}},
 		Encode:        map[string]v4l2m2m.Size{"H264": {Width: 1920, Height: 1088}},

@@ -29,6 +29,21 @@ func SharedCaptureActive() bool {
 	return sharedCaptureState("/sys/module/meson_vdec/parameters")
 }
 
+// SharedCaptureAvailable also accepts per-session sharing without disabling
+// ordinary FFmpeg decoding on the same installed driver.
+func SharedCaptureAvailable() bool {
+	return sharedCaptureAvailable("/sys/module/meson_vdec/parameters")
+}
+
+func sharedCaptureAvailable(directory string) bool {
+	data, err := os.ReadFile(filepath.Join(directory, "capture_shared"))
+	if err == nil && (strings.TrimSpace(string(data)) == "Y" || strings.TrimSpace(string(data)) == "1") {
+		return true
+	}
+	data, err = os.ReadFile(filepath.Join(directory, "capture_contiguous"))
+	return err == nil && (strings.TrimSpace(string(data)) == "Y" || strings.TrimSpace(string(data)) == "1")
+}
+
 func sharedCaptureState(directory string) bool {
 	data, err := os.ReadFile(filepath.Join(directory, "capture_contiguous"))
 	if err != nil {

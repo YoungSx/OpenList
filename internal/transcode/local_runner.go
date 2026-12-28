@@ -21,6 +21,7 @@ import (
 
 // detectV4L2M2M 可在测试中替换，避免依赖本机设备
 var detectV4L2M2M = v4l2m2m.DetectForFFmpeg
+var sharedCaptureAvailable = v4l2m2m.SharedCaptureAvailable
 
 // hardwareSession reserves the single-device scheduler for every opted-in
 // session, including one started before a device becomes available.
@@ -37,7 +38,7 @@ func SharedCaptureEnabled() bool {
 			return false
 		}
 	}
-	return v4l2m2m.SharedCaptureActive()
+	return sharedCaptureAvailable()
 }
 
 // SharedCaptureRequested reports only the operator's explicit opt-in. It makes
