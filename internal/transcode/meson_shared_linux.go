@@ -732,7 +732,11 @@ func countSharedPacketsMode(reader io.Reader, frameRate string, manifest *shared
 		end := new(big.Rat).Sub(sharedPacketTime(lastAudio, ticks[1]), sharedPacketTime(firstVideo, ticks[0]))
 		end.Add(end, sharedPacketTime(lastDuration, ticks[1]))
 		minimumEnd, _ := sharedAudioTime(manifest.EffectiveStart)
-		minimumEnd.Add(minimumEnd, big.NewRat(outputSamples-1, 48000))
+		if copiedAudio {
+			minimumEnd, _ = sharedAudioTime(manifest.LogicalEnd)
+		} else {
+			minimumEnd.Add(minimumEnd, big.NewRat(outputSamples-1, 48000))
+		}
 		maximumEnd := new(big.Rat).Add(minimumEnd, frameTime)
 		if lastDuration <= 0 || sharedPacketTime(lastDuration, ticks[1]).Cmp(new(big.Rat).Add(frameTime, tolerance)) > 0 ||
 			end.Cmp(new(big.Rat).Sub(minimumEnd, tolerance)) < 0 || end.Cmp(new(big.Rat).Add(maximumEnd, tolerance)) > 0 {

@@ -1661,4 +1661,24 @@ func TestSharedDirectAudioCopySelectionAndFallback(t *testing.T) {
 			}
 		})
 	}
+
+	// Stream copy validates the tail against container logical_end when the
+	// final packet carries a shorter duration than a full 1024-sample frame.
+	trimmed := &sharedAudioManifest{
+		Version: 2, Codec: "aac", Profile: "LC", SampleRate: 48000, Channels: 2, FrameSamples: 1024,
+		TimeBase: "1/48000", VideoOrigin: "0", InputOffset: "0", EffectiveStart: "0", LogicalEnd: "1/32",
+		DecodedSamples: 2048, OutputSamples: 2048, ExpectedPackets: 3,
+		PrimingSamples: 1024, DiscardPadding: 0, SourceSHA256: strings.Repeat("0", 64),
+	}
+	fh := "#format: frame checksums\n#tb 0: 1/90000\n#tb 1: 1/48000\n#media_type 1: audio\n#codec_id 1: aac\n#sample_rate 1: 48000\n" +
+		"0,0,0,3000,10,00000001\n" +
+		"1,-1024,-1024,1024,10,00000001\n" +
+		"1,0,0,1024,10,00000001\n" +
+		"1,1024,1024,512,10,00000001\n"
+	if count, err := countSharedPacketsMode(strings.NewReader(fh), "30/1", trimmed, true); err != nil || count != 1 {
+		t.Fatalf("copied audio with trimmed final duration failed: count=%d err=%v", count, err)
+	}
+	if _, err := countSharedPacketsMode(strings.NewReader(fh), "30/1", trimmed, false); err == nil {
+		t.Fatal("expected re-encoded mode to still enforce full output_samples tail")
+	}
 }
