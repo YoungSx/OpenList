@@ -77,7 +77,9 @@ func TestTranscodePlayStartsWithoutOpeningTheSource(t *testing.T) {
 		if !ok || !strings.HasPrefix(job.SourceURL, "http") || strings.Contains(job.SourceURL, root) {
 			t.Fatal("remote worker received a Master-only file path")
 		}
-		if job.Probe != (transcode.SourceProbe{Size: int64(len("test source"))}) || len(job.Profiles) != 1 || !strings.Contains(job.Profiles[0].Scale, "min(iw,1920)") {
+		if job.Probe != (transcode.SourceProbe{Size: int64(len("test source"))}) || len(job.Profiles) != 1 ||
+			!strings.Contains(job.Profiles[0].Scale, "min(1920,") || !strings.Contains(job.Profiles[0].Scale, "min(1080,") ||
+			job.Profiles[0].WidthLimit != 1920 || job.Profiles[0].HeightLimit != 1080 {
 			t.Fatalf("job depends on probed metadata: probe=%+v profiles=%+v", job.Probe, job.Profiles)
 		}
 		if firstJob != "" && firstJob != job.ID {
