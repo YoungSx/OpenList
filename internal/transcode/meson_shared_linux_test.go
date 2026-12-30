@@ -1258,7 +1258,7 @@ func TestSharedDirectAudioRetainsAudioLeadingVideo(t *testing.T) {
 			if !bytes.Equal(packets.Bytes(), original.Bytes()) {
 				t.Fatalf("probe optimization changed encoded packets or timestamps")
 			}
-			if count, err := countSharedPackets(&packets, "30/1", manifest); err != nil || count != 24 {
+			if count, err := countSharedPacketsMode(&packets, "30/1", manifest, optionValue(consumer, "-c:a") == "copy"); err != nil || count != 24 {
 				t.Fatalf("audio leading clock count=%d err=%v", count, err)
 			}
 		})
@@ -1473,7 +1473,7 @@ func TestSharedConsumerWithOfficialFFmpeg(t *testing.T) {
 			}
 			packetData := counter.String()
 			expected, _ := strconv.ParseInt(tc.frames, 10, 64)
-			if count, err := countSharedPackets(&counter, tc.fps+"/1", manifest); err != nil || count != expected {
+			if count, err := countSharedPacketsMode(&counter, tc.fps+"/1", manifest, optionValue(consumerArgs, "-c:a") == "copy"); err != nil || count != expected {
 				t.Fatalf("official encoded-AU counter changed: count=%d err=%v\n%s", count, err, packetData)
 			}
 			probe := exec.CommandContext(ctx, ffprobe, "-v", "error", "-count_frames", "-show_entries", "stream=codec_type,width,height,nb_read_frames,channels,sample_rate", "-of", "json", filepath.Join(dir, "playlist.m3u8"))
@@ -1520,6 +1520,144 @@ func TestSharedConsumerWithOfficialFFmpeg(t *testing.T) {
 				} else if strings.Join(args, ",") != strings.Join(hashes, ",") {
 					t.Fatal("video-copy HLS changed decoded pixels")
 				}
+			}
+		})
+	}
+}
+
+func TestSharedAudioHashOverlapsProducerAdmission(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source.mp4")
+	if err := os.WriteFile(source, []byte("source-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	producerStarted := filepath.Join(dir, "producer-started")
+	consumerStarted := filepath.Join(dir, "consumer-started")
+	hashDone := make(chan struct{})
+	origHash := sharedAudioHash
+	t.Cleanup(func() { sharedAudioHash = origHash })
+
+	// 1. Producer starts while sharedAudioHash is still running, and consumer
+	//    still receives the completed verified digest before launching.
+	sharedAudioHash = func(ctx context.Context, path string) (*sharedSourceDigest, error) {
+		defer close(hashDone)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(producerStarted); err == nil {
+				break
+			}
+			if ctx.Err() != nil || time.Now().After(deadline) {
+				return nil, fmt.Errorf("producer never started while hash ran")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		return &sharedSourceDigest{value: strings.Repeat("a", 64), state: info}, nil
+	}
+	marker := strings.Replace(fakeSharedAudioMarker(), strings.Repeat("0", 64), strings.Repeat("a", 64), 1)
+	producer := pythonProgram(t, dir, "producer.py", "import pathlib,sys\n"+
+		"pathlib.Path("+strconv.Quote(producerStarted)+").touch()\n"+
+		"print("+strconv.Quote(marker)+",file=sys.stderr,flush=True)\n"+
+		"print('MESON8B_SHARED_READY frames=1',file=sys.stderr,flush=True)\n")
+	consumer := pythonProgram(t, dir, "consumer.py", "import pathlib,sys\npathlib.Path("+strconv.Quote(consumerStarted)+").touch()\n")
+	consumerArgs := []string{"-i", "pipe:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000", "-f", "hls", filepath.Join(dir, "out.m3u8")}
+	_, err = runSharedPipeline(context.Background(), "python3", []string{producer}, consumer, consumerArgs, "30/1", io.Discard, sharedAudioSource{required: true, path: source})
+	// Consumer stub does not emit framehash, so pipeline fails after launching consumer.
+	if err == nil {
+		t.Fatal("expected stub consumer failure")
+	}
+	select {
+	case <-hashDone:
+	default:
+		t.Fatal("runSharedPipeline returned before background hash goroutine finished")
+	}
+	if _, err := os.Stat(producerStarted); err != nil {
+		t.Fatal("producer did not start in parallel with hash")
+	}
+	if _, err := os.Stat(consumerStarted); err != nil {
+		t.Fatal("consumer did not start after matching overlapped hash: err=" + err.Error())
+	}
+
+	// 2. Mismatched overlapped hash rejects before launching consumer.
+	if err := os.Remove(consumerStarted); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	sharedAudioHash = func(ctx context.Context, path string) (*sharedSourceDigest, error) {
+		return &sharedSourceDigest{value: strings.Repeat("b", 64), state: info}, nil
+	}
+	used, err := runSharedPipeline(context.Background(), "python3", []string{producer}, consumer, consumerArgs, "30/1", io.Discard, sharedAudioSource{required: true, path: source})
+	if !used || err == nil || !strings.Contains(err.Error(), "changed after admission") {
+		t.Fatalf("expected hash mismatch rejection, got used=%v err=%v", used, err)
+	}
+	if _, err := os.Stat(consumerStarted); !os.IsNotExist(err) {
+		t.Fatal("consumer started despite mismatched overlapped hash")
+	}
+}
+
+func TestSharedDirectAudioCopySelectionAndFallback(t *testing.T) {
+	baseArgs := []string{
+		"-i", "pipe:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000",
+		"-f", "hls", "-hls_time", "2", "/tmp/playlist.m3u8",
+	}
+	baseManifest := func() *sharedAudioManifest {
+		return &sharedAudioManifest{
+			Version: 2, Codec: "aac", Profile: "LC", SampleRate: 48000, Channels: 2, FrameSamples: 1024,
+			TimeBase: "1/48000", VideoOrigin: "0", InputOffset: "0", EffectiveStart: "0", LogicalEnd: "1",
+			DecodedSamples: 48128, OutputSamples: 48128, ExpectedPackets: 48,
+			PrimingSamples: 1024, DiscardPadding: 0, SourceSHA256: strings.Repeat("0", 64),
+		}
+	}
+
+	// Eligible stereo 48 kHz AAC-LC with priming=1024 or priming=0 selects -c:a copy.
+	for _, priming := range []int64{0, 1024} {
+		m := baseManifest()
+		m.PrimingSamples = priming
+		if priming == 0 {
+			m.DecodedSamples, m.OutputSamples, m.ExpectedPackets = 49152, 49152, 49
+		}
+		got, err := sharedDirectAudioArgs(baseArgs, "/tmp/source.mp4", m)
+		if err != nil {
+			t.Fatalf("priming=%d: %v", priming, err)
+		}
+		if optionValue(got, "-c:a") != "copy" {
+			t.Fatalf("priming=%d: expected -c:a copy, got %v", priming, got)
+		}
+		for _, stripped := range []string{"-b:a", "-ac", "-ar"} {
+			if optionValue(got, stripped) != "" {
+				t.Fatalf("priming=%d: expected %s stripped with -c:a copy, got %v", priming, stripped, got)
+			}
+		}
+	}
+
+	// Incompatible stream properties or explicit audio transforms fall back to AAC re-encode.
+	cases := []struct {
+		name   string
+		mutate func(*sharedAudioManifest)
+		extra  []string
+	}{
+		{"sample_rate_44100", func(m *sharedAudioManifest) { m.SampleRate = 44100 }, nil},
+		{"mono", func(m *sharedAudioManifest) { m.Channels = 1 }, nil},
+		{"discard_padding", func(m *sharedAudioManifest) { m.DiscardPadding = 128; m.DecodedSamples -= 128 }, nil},
+		{"non_multiple", func(m *sharedAudioManifest) { m.DecodedSamples = 48000 }, nil},
+		{"audio_filter", func(m *sharedAudioManifest) {}, []string{"-af", "volume=1"}},
+		{"audio_bsf", func(m *sharedAudioManifest) {}, []string{"-bsf:a", "aac_adtstoasc"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := baseManifest()
+			tc.mutate(m)
+			args := append([]string(nil), baseArgs[:10]...)
+			args = append(args, tc.extra...)
+			args = append(args, baseArgs[10:]...)
+			got, err := sharedDirectAudioArgs(args, "/tmp/source.mp4", m)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if optionValue(got, "-c:a") != "aac" || optionValue(got, "-ar") != "48000" || optionValue(got, "-ac") != "2" || optionValue(got, "-b:a") != "160k" {
+				t.Fatalf("expected AAC re-encode fallback, got %v", got)
 			}
 		})
 	}

@@ -346,6 +346,29 @@ func teeOptionEscape(value string) string {
 	return quoted.String()
 }
 
+func hasSharedAudioTransform(args []string) bool {
+	for _, arg := range args {
+		if arg == "-af" || arg == "-bsf:a" {
+			return true
+		}
+	}
+	return false
+}
+
+func canCopySharedAudio(manifest *sharedAudioManifest, args []string) bool {
+	if manifest == nil || hasSharedAudioTransform(args) {
+		return false
+	}
+	return manifest.Codec == "aac" &&
+		manifest.Profile == "LC" &&
+		manifest.SampleRate == 48000 &&
+		manifest.Channels == 2 &&
+		manifest.FrameSamples == 1024 &&
+		manifest.DiscardPadding == 0 &&
+		(manifest.PrimingSamples == 0 || manifest.PrimingSamples == 1024) &&
+		(manifest.DecodedSamples+manifest.PrimingSamples)%1024 == 0
+}
+
 func sharedDirectAudioArgs(args []string, source string, manifest *sharedAudioManifest) ([]string, error) {
 	if !filepath.IsAbs(source) || manifest == nil {
 		return nil, fmt.Errorf("shared direct audio requires the original absolute source")
@@ -380,6 +403,7 @@ func sharedDirectAudioArgs(args []string, source string, manifest *sharedAudioMa
 		"-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy")
 	options := []string{"f=hls"}
 	playlist := ""
+	audioOpts := make([]string, 0, 12)
 	for i := input + 2; i < len(args); i++ {
 		arg := args[i]
 		if arg == "-f" {
@@ -408,17 +432,32 @@ func sharedDirectAudioArgs(args []string, source string, manifest *sharedAudioMa
 			if i+1 >= len(args) {
 				return nil, fmt.Errorf("missing shared audio option")
 			}
-			consumer = append(consumer, arg, args[i+1])
+			audioOpts = append(audioOpts, arg, args[i+1])
 			i++
 		case "-sn", "-dn":
-			consumer = append(consumer, arg)
+			audioOpts = append(audioOpts, arg)
 		default:
 			return nil, fmt.Errorf("unsupported shared audio option %s", arg)
 		}
 	}
-	if playlist == "" || optionValue(consumer, "-c:a") != "aac" ||
-		optionValue(consumer, "-ar") != "48000" || optionValue(consumer, "-ac") != "2" {
+	if playlist == "" || optionValue(audioOpts, "-c:a") != "aac" ||
+		optionValue(audioOpts, "-ar") != "48000" || optionValue(audioOpts, "-ac") != "2" {
 		return nil, fmt.Errorf("shared audio requires stereo 48kHz AAC and HLS output")
+	}
+	if canCopySharedAudio(manifest, audioOpts) {
+		for i := 0; i < len(audioOpts); i++ {
+			switch audioOpts[i] {
+			case "-c:a":
+				consumer = append(consumer, "-c:a", "copy")
+				i++
+			case "-b:a", "-ac", "-ar":
+				i++
+			default:
+				consumer = append(consumer, audioOpts[i])
+			}
+		}
+	} else {
+		consumer = append(consumer, audioOpts...)
 	}
 	// Both slaves receive exactly the same encoded AAC/video packets. An HLS
 	// failure is fatal (tee's default), never hidden behind a successful count.
@@ -523,13 +562,17 @@ func sharedPacketTime(pts int64, tick *big.Rat) *big.Rat {
 }
 
 func countSharedPackets(reader io.Reader, frameRate string, sourceAudio ...*sharedAudioManifest) (int64, error) {
-	scanner := bufio.NewScanner(reader)
-	var count, audioCount int64
-	rate, invalid := sharedRational(frameRate)
 	var manifest *sharedAudioManifest
 	if len(sourceAudio) != 0 {
 		manifest = sourceAudio[0]
 	}
+	return countSharedPacketsMode(reader, frameRate, manifest, false)
+}
+
+func countSharedPacketsMode(reader io.Reader, frameRate string, manifest *sharedAudioManifest, copiedAudio bool) (int64, error) {
+	scanner := bufio.NewScanner(reader)
+	var count, audioCount int64
+	rate, invalid := sharedRational(frameRate)
 	var ticks [2]*big.Rat
 	var firstVideo, previousVideo, firstAudio, previousAudio, lastAudio, lastDuration int64
 	var sampleRate int64
@@ -661,7 +704,11 @@ func countSharedPackets(reader io.Reader, frameRate string, sourceAudio ...*shar
 		tolerance.Add(tolerance, ticks[1]).Add(tolerance, big.NewRat(1, 48000))
 		first := new(big.Rat).Sub(sharedPacketTime(firstAudio, ticks[1]), sharedPacketTime(firstVideo, ticks[0]))
 		expectedStart, _ := sharedAudioTime(manifest.EffectiveStart)
-		expectedStart.Sub(expectedStart, big.NewRat(1024, 48000))
+		if copiedAudio {
+			expectedStart.Sub(expectedStart, big.NewRat(manifest.PrimingSamples, 48000))
+		} else {
+			expectedStart.Sub(expectedStart, big.NewRat(1024, 48000))
+		}
 		if !sharedTimeClose(first, expectedStart, tolerance) {
 			invalid = fmt.Errorf("shared audio offset differs from the source")
 		}
@@ -669,9 +716,14 @@ func countSharedPackets(reader io.Reader, frameRate string, sourceAudio ...*shar
 		// duration. Require exact encoded packet count and complete source
 		// samples, while retaining padded decoder output as separate evidence.
 		outputSamples := manifest.OutputSamples
-		allowed := audioCount == manifest.ExpectedPackets
-		if manifest.SampleRate != 48000 {
-			allowed = allowed || outputSamples%1024 == 0 && audioCount == manifest.ExpectedPackets+1 || outputSamples%1024 == 1 && audioCount == manifest.ExpectedPackets-1
+		var allowed bool
+		if copiedAudio {
+			allowed = audioCount == (manifest.DecodedSamples+manifest.PrimingSamples)/1024
+		} else {
+			allowed = audioCount == manifest.ExpectedPackets
+			if manifest.SampleRate != 48000 {
+				allowed = allowed || outputSamples%1024 == 0 && audioCount == manifest.ExpectedPackets+1 || outputSamples%1024 == 1 && audioCount == manifest.ExpectedPackets-1
+			}
 		}
 		if !allowed {
 			invalid = fmt.Errorf("shared audio packet count differs from source samples")
@@ -884,6 +936,13 @@ type sharedAudioSource struct {
 	path     string
 }
 
+type sharedDigestResult struct {
+	digest *sharedSourceDigest
+	err    error
+}
+
+var sharedAudioHash = hashSharedAudioSource
+
 func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []string, ffmpegPath string, consumerArgs []string, frameRate string, stderr io.Writer, audioSource ...sharedAudioSource) (bool, error) {
 	pipeRead, pipeWrite, err := os.Pipe()
 	if err != nil {
@@ -899,14 +958,35 @@ func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []
 	defer stderrWrite.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// Complete the independent source read before any hardware allocation.
-	// Admission later binds this digest to the producer's manifest and file
-	// identity; the complete source is read again after both clients finish.
+	// Overlap the independent source read with producer probing/budgeting so
+	// large files do not add a serialized full-file read before startup. The
+	// digest and file identity are verified before launching the consumer, and
+	// the complete source is read again after both clients finish.
+	var digestCh chan sharedDigestResult
+	var digestOnce sync.Once
 	var sourceDigest *sharedSourceDigest
 	var sourceErr error
 	if len(audioSource) == 1 && audioSource[0].required {
-		sourceDigest, sourceErr = hashSharedAudioSource(ctx, audioSource[0].path)
+		digestCh = make(chan sharedDigestResult, 1)
+		path := audioSource[0].path
+		go func() {
+			digest, err := sharedAudioHash(ctx, path)
+			digestCh <- sharedDigestResult{digest: digest, err: err}
+		}()
 	}
+	waitDigest := func() (*sharedSourceDigest, error) {
+		if digestCh != nil {
+			digestOnce.Do(func() {
+				res := <-digestCh
+				sourceDigest, sourceErr = res.digest, res.err
+			})
+		}
+		return sourceDigest, sourceErr
+	}
+	defer func() {
+		cancel()
+		waitDigest()
+	}()
 	if stderr == nil {
 		stderr = io.Discard
 	}
@@ -1005,6 +1085,7 @@ func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []
 	}
 	defer hashRead.Close()
 	defer hashWrite.Close()
+	copiedAudio := false
 	if expectedAudio != nil {
 		if len(audioSource) != 1 {
 			if processErr := finishProducer(); pendingSharedCleanup(processErr) != nil {
@@ -1013,6 +1094,7 @@ func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []
 			return true, fmt.Errorf("shared audio source is missing")
 		}
 		source := audioSource[0].path
+		sourceDigest, sourceErr = waitDigest()
 		state, statErr := os.Stat(source)
 		err = sourceErr
 		if err == nil && (statErr != nil || sourceDigest == nil ||
@@ -1046,6 +1128,7 @@ func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []
 			}
 			return true, err
 		}
+		copiedAudio = optionValue(consumerArgs, "-c:a") == "copy"
 	}
 	consumer := sharedProcess(ctx, ffmpegPath, consumerArgs)
 	consumer.Stdin, consumer.Stdout, consumer.Stderr = pipeRead, hashWrite, output
@@ -1059,7 +1142,7 @@ func runSharedPipeline(ctx context.Context, producerPath string, producerArgs []
 	hashWrite.Close()
 	packetCount := make(chan sharedAdmission, 1)
 	go func() {
-		frames, err := countSharedPackets(hashRead, frameRate, expectedAudio)
+		frames, err := countSharedPacketsMode(hashRead, frameRate, expectedAudio, copiedAudio)
 		packetCount <- sharedAdmission{frames: frames, err: err}
 	}()
 	consumerDone := waitSharedProcess(consumer)
