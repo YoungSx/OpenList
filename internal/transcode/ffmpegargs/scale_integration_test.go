@@ -98,3 +98,71 @@ func TestResolutionLimitProducesExpectedFFmpegOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestResolutionBoundsProducesExpectedFFmpegOutput(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("requires host FFmpeg")
+	}
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("requires host FFprobe")
+	}
+	for _, tc := range []struct {
+		name                             string
+		width, height, maxW, maxH        int
+		outW, outH                       int
+	}{
+		{"portrait 720x1280 in 1920x1080", 720, 1280, 1920, 1080, 606, 1080},
+		{"portrait 1080x1920 in 1920x1080", 1080, 1920, 1920, 1080, 606, 1080},
+		{"landscape 1280x720 in 1920x1080", 1280, 720, 1920, 1080, 1280, 720},
+		{"landscape 1920x1080 in 1920x1080", 1920, 1080, 1920, 1080, 1920, 1080},
+		{"landscape 3840x2160 in 1920x1080", 3840, 2160, 1920, 1080, 1920, 1080},
+		{"portrait 1080x1920 in 1280x720", 1080, 1920, 1280, 720, 404, 720},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			dir := t.TempDir()
+			input := filepath.Join(dir, "input.nut")
+			cmd := exec.CommandContext(ctx, ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+				fmt.Sprintf("testsrc=size=%dx%d:rate=10", tc.width, tc.height),
+				"-frames:v", "1", "-c:v", "rawvideo", "-threads", "1", input)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("generate source: %v: %s", err, output)
+			}
+			// Omit source dimensions so FFmpeg evaluates the runtime box expression.
+			scale, err := LimitScaleBounds(SourceProbe{}, tc.maxW, tc.maxH)
+			if err != nil {
+				t.Fatal(err)
+			}
+			playlist := filepath.Join(dir, "playlist.m3u8")
+			args, err := Build(input, SourceProbe{FrameRate: "10/1"}, Profile{VideoCodec: "h264", Scale: scale},
+				2, 0, 0, 0, filepath.Join(dir, "seg-%d.ts"), playlist, v4l2m2m.Caps{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			args = append([]string{"-threads", "1", "-filter_threads", "1"}, args...)
+			if output, err := exec.CommandContext(ctx, ffmpeg, args...).CombinedOutput(); err != nil {
+				t.Fatalf("transcode: %v: %s", err, output)
+			}
+			output, err := exec.CommandContext(ctx, ffprobe, "-v", "error", "-select_streams", "v:0",
+				"-count_frames", "-show_entries", "stream=width,height,nb_read_frames", "-of", "json", playlist).CombinedOutput()
+			if err != nil {
+				t.Fatalf("probe output: %v: %s", err, output)
+			}
+			var result struct {
+				Streams []struct {
+					Width, Height int
+					Frames        string `json:"nb_read_frames"`
+				} `json:"streams"`
+			}
+			if err := json.Unmarshal(output, &result); err != nil {
+				t.Fatal(err)
+			}
+			if len(result.Streams) != 1 || result.Streams[0].Width != tc.outW || result.Streams[0].Height != tc.outH || result.Streams[0].Frames != "1" {
+				t.Fatalf("unexpected decoded output: %s; want %dx%d, one frame", output, tc.outW, tc.outH)
+			}
+		})
+	}
+}

@@ -254,3 +254,58 @@ func TestRotationUsesDisplayWidthForLimitAndEncoder(t *testing.T) {
 		}
 	}
 }
+
+func TestLimitScaleBoundsPortraitAndHardwareEncoder(t *testing.T) {
+	caps := v4l2m2m.Caps{
+		Decode: map[string]v4l2m2m.Size{"H264": {Width: 1920, Height: 1088}},
+		Encode: map[string]v4l2m2m.Size{"H264": {Width: 1920, Height: 1088}},
+	}
+	for _, tc := range []struct {
+		name                      string
+		width, height, rotation   int
+		maxW, maxH                int
+		scale                     string
+		outputWidth, outputHeight int
+	}{
+		{"portrait 720x1280 fits 1080p box", 720, 1280, 0, 1920, 1080, "-2:1080", 608, 1080},
+		{"portrait 1080x1920 fits 1080p box", 1080, 1920, 0, 1920, 1080, "-2:1080", 608, 1080},
+		{"portrait 4k fits 1080p box", 2160, 3840, 0, 1920, 1080, "-2:1080", 608, 1080},
+		{"portrait 1080x1920 fits 720p box", 1080, 1920, 0, 1280, 720, "-2:720", 406, 720},
+		{"tall box 1000x1200 fits 1080p box", 1000, 1200, 0, 1920, 1080, "-2:1080", 900, 1080},
+		{"rotated 1920x1080 fits 1080p box", 1920, 1080, 90, 1920, 1080, "-2:1080", 608, 1080},
+		{"landscape 1280x720 unchanged", 1280, 720, 0, 1920, 1080, "", 1280, 720},
+		{"landscape 1920x1080 unchanged", 1920, 1080, 0, 1920, 1080, "", 1920, 1080},
+		{"landscape 3840x2160 fits 1080p box", 3840, 2160, 0, 1920, 1080, "1920:-2", 1920, 1080},
+		{"odd portrait inside box trims only odd pixels", 719, 1079, 0, 1920, 1080, "718:1078", 718, 1078},
+		{"extreme tall portrait stays encodable", 3, 4096, 0, 1920, 1080, "2:1080", 2, 1080},
+		{"portrait slightly taller than box", 720, 1081, 0, 1920, 1080, "-2:1080", 720, 1080},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := SourceProbe{VideoCodec: "h264", PixFmt: "yuv420p", Width: tc.width, Height: tc.height, Rotation: tc.rotation}
+			scale, err := LimitScaleBounds(probe, tc.maxW, tc.maxH)
+			if err != nil || scale != tc.scale {
+				t.Fatalf("LimitScaleBounds = %q, %v; want %q", scale, err, tc.scale)
+			}
+			dw, dh := probe.DisplaySize()
+			ow, oh, ok := v4l2m2m.OutputSize(dw, dh, scale)
+			if !ok || ow != tc.outputWidth || oh != tc.outputHeight {
+				t.Fatalf("output = %dx%d, %v; want %dx%d", ow, oh, ok, tc.outputWidth, tc.outputHeight)
+			}
+			if ow > tc.maxW || oh > tc.maxH || ow > dw || oh > dh || ow%2 != 0 || oh%2 != 0 {
+				t.Fatalf("output out of bounds or enlarged: %dx%d (box %dx%d, src %dx%d)", ow, oh, tc.maxW, tc.maxH, dw, dh)
+			}
+			if got := caps.Encoder("h264", dw, dh, scale); got != "h264_v4l2m2m" {
+				t.Fatalf("hardware encoder rejected fitted output %dx%d (scale=%q): %q", ow, oh, scale, got)
+			}
+		})
+	}
+	if _, err := LimitScaleBounds(SourceProbe{}, 1920, -1); err == nil {
+		t.Fatal("negative height limit accepted")
+	}
+	if _, err := LimitScaleBounds(SourceProbe{}, 1920, 1); err == nil {
+		t.Fatal("height limit 1 accepted")
+	}
+	if _, err := LimitScaleBounds(SourceProbe{}, 0, 1080); err == nil {
+		t.Fatal("zero width with nonzero height accepted")
+	}
+}

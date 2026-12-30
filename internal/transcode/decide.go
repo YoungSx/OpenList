@@ -87,33 +87,33 @@ func getExt(name string) string {
 	return name[i:]
 }
 
-// BuildProfile applies the configured width limit. Unknown source dimensions
-// are resolved by FFmpeg while transcoding. Portrait videos use the same
-// width limit; the setting is not a bounding box or a longest-edge limit.
+// BuildProfile fits the display dimensions inside the configured resolution
+// box without enlarging the source. Unknown source dimensions are resolved by
+// FFmpeg while transcoding.
 func BuildProfile(probe SourceProbe) (Profile, error) {
 	res := setting.GetStr(conf.TranscodeOutputResolution)
-	width := 0
+	width, height := 0, 0
 	name := "default"
 	switch res {
 	case "source":
 		name = "source"
 	case "3840x2160":
-		width = 3840
+		width, height = 3840, 2160
 		name = "2160p"
 	case "2560x1440":
-		width = 2560
+		width, height = 2560, 1440
 		name = "1440p"
 	case "1920x1080":
-		width = 1920
+		width, height = 1920, 1080
 		name = "1080p"
 	case "1280x720":
-		width = 1280
+		width, height = 1280, 720
 		name = "720p"
 	case "854x480":
-		width = 854
+		width, height = 854, 480
 		name = "480p"
 	}
-	scale, err := ffmpegargs.LimitScale(probe, width)
+	scale, err := ffmpegargs.LimitScaleBounds(probe, width, height)
 	if err != nil {
 		return Profile{}, err
 	}
@@ -123,6 +123,7 @@ func BuildProfile(probe SourceProbe) (Profile, error) {
 		VideoBitrate: setting.GetStr(conf.TranscodeOutputBitrate),
 		Scale:        scale,
 		WidthLimit:   width,
+		HeightLimit:  height,
 		AudioCodec:   setting.GetStr(conf.TranscodeOutputAudioCodec),
 		AudioBitrate: setting.GetStr(conf.TranscodeOutputAudioBitrate),
 		HWAccel:      setting.GetStr(conf.TranscodeHWAccel),

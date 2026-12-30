@@ -39,8 +39,9 @@ type Profile struct {
 	Name         string `json:"name"`                  // 例如 1080p
 	VideoCodec   string `json:"video_codec"`           // h264 / hevc / av1
 	VideoBitrate string `json:"video_bitrate"`         // 例如 4000k
-	Scale        string `json:"scale"`                 // 例如 1920:-2
-	WidthLimit   int    `json:"width_limit,omitempty"` // Runtime width ceiling for unprobed inputs.
+	Scale        string `json:"scale"`                  // 例如 1920:-2 或 -2:1080
+	WidthLimit   int    `json:"width_limit,omitempty"`  // Runtime width ceiling for unprobed inputs.
+	HeightLimit  int    `json:"height_limit,omitempty"` // Runtime height ceiling for unprobed inputs.
 	AudioCodec   string `json:"audio_codec"`           // aac / mp3 / opus / copy
 	AudioBitrate string `json:"audio_bitrate"`         // 例如 160k
 	HWAccel      string `json:"hwaccel"`               // worker 端如何选择硬件加速

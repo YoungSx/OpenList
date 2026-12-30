@@ -103,3 +103,26 @@ func TestUnprobedRateCandidatesPreserveConfiguredCeiling(t *testing.T) {
 		}
 	}
 }
+
+func TestCandidatesAcceptHeightBoundPortraitScale(t *testing.T) {
+	probe := ffmpegargs.SourceProbe{Width: 720, Height: 1280}
+	scale, err := ffmpegargs.LimitScaleBounds(probe, 1920, 1080)
+	if err != nil || scale != "-2:1080" {
+		t.Fatalf("LimitScaleBounds = %q, %v; want -2:1080", scale, err)
+	}
+	profile := ffmpegargs.Profile{WidthLimit: 1920, HeightLimit: 1080, Scale: scale, VideoBitrate: "4000k", RatePolicy: "downscale"}
+	candidates, err := Candidates(profile, probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Resolved starting width is 608, so smaller candidates are 426:-2 and 320:-2.
+	wantScales := []string{"-2:1080", "426:-2", "320:-2"}
+	if len(candidates) != len(wantScales) {
+		t.Fatalf("got %d candidates, want %d: %+v", len(candidates), len(wantScales), candidates)
+	}
+	for i, want := range wantScales {
+		if candidates[i].Scale != want {
+			t.Fatalf("candidate %d scale = %q, want %q", i, candidates[i].Scale, want)
+		}
+	}
+}

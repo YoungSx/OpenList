@@ -141,7 +141,7 @@ func Candidates(profile ffmpegargs.Profile, probe ffmpegargs.SourceProbe) ([]ffm
 			}
 			p := profile
 			p.WidthLimit = candidate
-			p.Scale, _ = ffmpegargs.LimitScale(probe, candidate)
+			p.Scale, _ = ffmpegargs.LimitScaleBounds(probe, candidate, profile.HeightLimit)
 			result = append(result, p)
 		}
 		return result, nil
@@ -151,20 +151,29 @@ func Candidates(profile ffmpegargs.Profile, probe ffmpegargs.SourceProbe) ([]ffm
 		if len(parts) != 2 {
 			return nil, fmt.Errorf("downscale policy requires an aspect-preserving width scale")
 		}
+		parsedWidth, werr := strconv.Atoi(parts[0])
 		height, herr := strconv.Atoi(parts[1])
-		// LimitScale uses an explicit even height only to align odd sources
-		// or to keep -2 rounding within the original height.
-		if herr != nil || (height != -2 && (height <= 0 || height%2 != 0)) {
-			return nil, fmt.Errorf("downscale policy requires an aspect-preserving width scale or an even output size")
-		}
-		var err error
-		width, err = strconv.Atoi(parts[0])
-		if err != nil || width <= 0 {
-			return nil, fmt.Errorf("invalid downscale width")
-		}
-		if width > sourceWidth {
-			width = sourceWidth
-			profile.Scale = fmt.Sprintf("%d:-2", width)
+		if werr == nil && parsedWidth == -2 && herr == nil && height > 0 && height%2 == 0 {
+			// Height-bound portrait scaling uses -2:<even_height>.
+			resolved, _, ok := v4l2m2m.OutputSize(sourceWidth, sourceHeight, profile.Scale)
+			if !ok {
+				return nil, fmt.Errorf("invalid downscale width")
+			}
+			width = resolved
+		} else {
+			// LimitScale uses an explicit even height only to align odd sources
+			// or to keep -2 rounding within the original height.
+			if herr != nil || (height != -2 && (height <= 0 || height%2 != 0)) {
+				return nil, fmt.Errorf("downscale policy requires an aspect-preserving width scale or an even output size")
+			}
+			if werr != nil || parsedWidth <= 0 {
+				return nil, fmt.Errorf("invalid downscale width")
+			}
+			width = parsedWidth
+			if width > sourceWidth {
+				width = sourceWidth
+				profile.Scale = fmt.Sprintf("%d:-2", width)
+			}
 		}
 	}
 	result := []ffmpegargs.Profile{profile}

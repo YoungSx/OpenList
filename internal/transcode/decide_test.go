@@ -28,8 +28,10 @@ func TestBuildProfileAppliesOutputWidthLimit(t *testing.T) {
 		{"1280x720", "720p", "1280:-2", 1920, 1080},
 		{"3840x2160", "2160p", "", 1920, 1080},
 		{"2560x1440", "1440p", "2560:-2", 3840, 2160},
-		{"854x480", "480p", "854:-2", 1920, 1080},
-		{"1920x1080", "1080p", "", 1080, 1920},
+		{"854x480", "480p", "-2:480", 1920, 1080},
+		{"1920x1080", "1080p", "-2:1080", 1080, 1920},
+		{"1920x1080", "1080p", "-2:1080", 720, 1280},
+		{"1280x720", "720p", "-2:720", 1080, 1920},
 		{"1920x1080", "1080p", "1280:720", 1281, 721},
 		{"1920x1080", "1080p", "1280:720", 1280, 721},
 		{"source", "source", "", 3840, 2160},
@@ -75,8 +77,9 @@ func TestBuildProfileDefersUnknownDimensionsToFFmpeg(t *testing.T) {
 	}
 	op.Cache.SetSetting(conf.TranscodeOutputResolution, &model.SettingItem{Key: conf.TranscodeOutputResolution, Value: "1920x1080"})
 	profile, err := BuildProfile(SourceProbe{})
-	if err != nil || !strings.Contains(profile.Scale, "min(iw,1920)") {
-		t.Fatalf("unknown source must use a runtime width ceiling: %+v, %v", profile, err)
+	if err != nil || !strings.Contains(profile.Scale, "min(1920,") || !strings.Contains(profile.Scale, "min(1080,") ||
+		profile.WidthLimit != 1920 || profile.HeightLimit != 1080 {
+		t.Fatalf("unknown source must use a runtime bounding box: %+v, %v", profile, err)
 	}
 }
 
