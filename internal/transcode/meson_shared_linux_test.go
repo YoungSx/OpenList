@@ -29,6 +29,28 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/transcode/v4l2m2m"
 )
 
+// Test producers emulate the executable interface, including the separate
+// checksum invocation. Production never supplies an interpreter.
+func writeTestHelper(path string, program []byte) error {
+	const header = `#!/usr/bin/env python3
+import sys
+if sys.argv[1:]==["--sha256-stdin"]:
+    import hashlib
+    print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())
+    sys.exit(0)
+`
+	return os.WriteFile(path, append([]byte(header), program...), 0o700)
+}
+
+func setChecksumHelper(t *testing.T) {
+	t.Helper()
+	helper := filepath.Join(t.TempDir(), "shared-transcode")
+	if err := writeTestHelper(helper, []byte("sys.exit(2)\n")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENLIST_MESON8B_SHARED_HELPER", helper)
+}
+
 func sharedTestInputs(t *testing.T) (*Job, Profile, []string) {
 	t.Helper()
 	previousAvailable := sharedCaptureAvailable
@@ -51,8 +73,8 @@ func sharedTestInputs(t *testing.T) (*Job, Profile, []string) {
 	if err := os.WriteFile(input, []byte("input"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	helper := filepath.Join(dir, "producer.py")
-	if err := os.WriteFile(helper, []byte("# producer\n"), 0o600); err != nil {
+	helper := filepath.Join(dir, "shared-transcode")
+	if err := writeTestHelper(helper, []byte("# producer\n")); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("OPENLIST_MESON8B_SHARED", "")
@@ -371,7 +393,7 @@ sys.stdout.write("#tb 0: 1/30\n0,0,0,1,5,00000001\n0,1,1,1,4,00000002\n")
 func TestSharedPreflightFailureFallsBackWithoutStartingConsumer(t *testing.T) {
 	job, profile, args := sharedTestInputs(t)
 	helper := os.Getenv("OPENLIST_MESON8B_SHARED_HELPER")
-	if err := os.WriteFile(helper, []byte("import sys\nsys.stderr.write('admission rejected\\n')\nsys.exit(2)\n"), 0o600); err != nil {
+	if err := writeTestHelper(helper, []byte("import sys\nsys.stderr.write('admission rejected\\n')\nsys.exit(2)\n")); err != nil {
 		t.Fatal(err)
 	}
 	called := 0
@@ -412,7 +434,7 @@ func TestSharedPostAdmissionFailureDoesNotFallback(t *testing.T) {
 	job, profile, args := sharedTestInputs(t)
 	job.Probe.AudioCodec = ""
 	helper := os.Getenv("OPENLIST_MESON8B_SHARED_HELPER")
-	if err := os.WriteFile(helper, []byte("import sys\nprint('MESON8B_SHARED_READY frames=1',file=sys.stderr,flush=True)\nsys.exit(7)\n"), 0o600); err != nil {
+	if err := writeTestHelper(helper, []byte("import sys\nprint('MESON8B_SHARED_READY frames=1',file=sys.stderr,flush=True)\nsys.exit(7)\n")); err != nil {
 		t.Fatal(err)
 	}
 	consumer := pythonProgram(t, t.TempDir(), "consumer.py", `import sys
@@ -692,7 +714,7 @@ pathlib.Path(pid_path).write_text(str(os.getpid())+" "+str(child.pid))
 while True:time.sleep(.01)
 `
 	helper := os.Getenv("OPENLIST_MESON8B_SHARED_HELPER")
-	if err := os.WriteFile(helper, []byte(fmt.Sprintf(program, strconv.Quote(producerPID), `print("MESON8B_SHARED_READY frames=1",file=sys.stderr,flush=True)`)), 0o600); err != nil {
+	if err := writeTestHelper(helper, []byte(fmt.Sprintf(program, strconv.Quote(producerPID), `print("MESON8B_SHARED_READY frames=1",file=sys.stderr,flush=True)`))); err != nil {
 		t.Fatal(err)
 	}
 	consumer := pythonProgram(t, dir, "consumer.py", fmt.Sprintf(program, strconv.Quote(consumerPID), ""))
@@ -981,7 +1003,7 @@ func TestSharedPipelineRequiresAdmittedSourceAudio(t *testing.T) {
 				program += "print(" + strconv.Quote(marker) + ",file=sys.stderr,flush=True)\n"
 			}
 			program += "print('MESON8B_SHARED_READY frames=24',file=sys.stderr,flush=True)\nsys.stdout.buffer.write(pathlib.Path(os.environ['SHARED_AUDIO_INPUT']).read_bytes())\n"
-			if err := os.WriteFile(helper, []byte(program), 0o600); err != nil {
+			if err := writeTestHelper(helper, []byte(program)); err != nil {
 				t.Fatal(err)
 			}
 			previous := runProcess
@@ -1100,6 +1122,7 @@ func TestSharedEncodedAudioChecksSourceSamplesAndClock(t *testing.T) {
 }
 
 func TestSharedSourceChecksumReadsEveryByteFromTheOpenedFile(t *testing.T) {
+	setChecksumHelper(t)
 	for _, size := range []int{0, 1, 63, 64, 65, 1024*1024 + 17} {
 		t.Run(strconv.Itoa(size), func(t *testing.T) {
 			data := make([]byte, size)
@@ -1129,11 +1152,11 @@ func TestSharedSourceChecksumCancelsAndRejectsWorkerFailure(t *testing.T) {
 	}
 	for _, program := range []string{"#!/bin/sh\nprintf invalid", "#!/bin/sh\nexit 1", "#!/bin/sh\nexec sleep 30"} {
 		t.Run(program, func(t *testing.T) {
-			worker := filepath.Join(t.TempDir(), "python3")
+			worker := filepath.Join(t.TempDir(), "shared-transcode")
 			if err := os.WriteFile(worker, []byte(program), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("PATH", filepath.Dir(worker)+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("OPENLIST_MESON8B_SHARED_HELPER", worker)
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
 			started := time.Now()
@@ -1149,6 +1172,7 @@ func TestSharedSourceChecksumCancelsAndRejectsWorkerFailure(t *testing.T) {
 }
 
 func TestSharedSourceIdentityRejectsSameBytesAfterRewriteOrReplacement(t *testing.T) {
+	setChecksumHelper(t)
 	path := filepath.Join(t.TempDir(), "source.mp4")
 	if err := os.WriteFile(path, []byte("source"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1276,7 +1300,7 @@ func TestSharedAudioSourceIdentityFailureDoesNotFallback(t *testing.T) {
 				program += "pathlib.Path(" + strconv.Quote(job.SourceURL) + ").unlink()\n"
 			}
 			program += "print('MESON8B_SHARED_READY frames=1',file=sys.stderr,flush=True)\n"
-			if err := os.WriteFile(helper, []byte(program), 0o600); err != nil {
+			if err := writeTestHelper(helper, []byte(program)); err != nil {
 				t.Fatal(err)
 			}
 			previous := runProcess
@@ -1391,7 +1415,7 @@ func TestSharedShortSuccessCannotFallbackOrPass(t *testing.T) {
 	job, profile, args := sharedTestInputs(t)
 	job.Probe.AudioCodec = ""
 	helper := os.Getenv("OPENLIST_MESON8B_SHARED_HELPER")
-	if err := os.WriteFile(helper, []byte("import sys\nprint('MESON8B_SHARED_READY frames=2',file=sys.stderr,flush=True)\nsys.stdout.write('two source pictures')\n"), 0o600); err != nil {
+	if err := writeTestHelper(helper, []byte("import sys\nprint('MESON8B_SHARED_READY frames=2',file=sys.stderr,flush=True)\nsys.stdout.write('two source pictures')\n")); err != nil {
 		t.Fatal(err)
 	}
 	consumer := pythonProgram(t, t.TempDir(), "consumer.py", "import sys\nsys.stdin.buffer.read()\nprint('#tb 0: 1/30\\n0,0,0,1,10,00000001')\n")
@@ -1680,5 +1704,40 @@ func TestSharedDirectAudioCopySelectionAndFallback(t *testing.T) {
 	}
 	if _, err := countSharedPacketsMode(strings.NewReader(fh), "30/1", trimmed, false); err == nil {
 		t.Fatal("expected re-encoded mode to still enforce full output_samples tail")
+	}
+}
+
+func TestSharedNativeExecutableWithoutInterpreterOnPath(t *testing.T) {
+	job, profile, args := sharedTestInputs(t)
+	job.Probe.AudioCodec = ""
+	helper := os.Getenv("OPENLIST_MESON8B_SHARED_HELPER")
+	if err := os.Chmod(helper, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := mesonSharedArgs(job, profile, 0, 60, "ffmpeg", args); got != nil {
+		t.Fatal("non-executable shared helper was selected")
+	}
+	marker := filepath.Join(t.TempDir(), "observed")
+	t.Setenv("OBSERVED", marker)
+	t.Setenv("PATH", t.TempDir())
+	script := `#!/bin/sh
+printf '%s\n%s\n' "$1" "$2" >"$OBSERVED"
+exit 2
+`
+	if err := os.WriteFile(helper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(helper, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	previous := runProcess
+	t.Cleanup(func() { runProcess = previous })
+	calls := 0
+	runProcess = func(context.Context, string, []string, io.Writer) error { calls++; return nil }
+	if err := runLocalTranscode(context.Background(), job, profile, 0, 60, "ffmpeg", args, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(marker); err != nil || string(got) != job.SourceURL+"\n--stream-ts\n" || calls != 1 {
+		t.Fatalf("direct helper invocation/fallback: %q calls=%d err=%v", got, calls, err)
 	}
 }

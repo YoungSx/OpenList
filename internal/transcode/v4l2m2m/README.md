@@ -200,8 +200,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath \
   -tags=jsoniter,netgo,osusergo -o build/local/worker ./cmd/worker
 ```
 
-The image recipe installs Python3 for the shared producer and an isolated SDK
-launcher. It copies the embedded-frontend backend into
+The image includes the isolated SDK launcher. The driver package supplies
+the static Rust producer, so the shared runtime needs no Python interpreter. It copies the embedded-frontend backend into
 `/opt/openlist/openlist` of official base
 `docker.io/openlistteam/openlist@sha256:a33e7616190fd95e575d9c3b5d3214027887b2a18886615eb9eebdd7830d75f8`
 with owner1001:1001 and mode755. It does not replace FFmpeg/ffprobe, and the
@@ -226,11 +226,18 @@ the shared consumer removes the ordinary chunk's output-duration limit so it
 cannot truncate HLS while the verification output still counts the final frame.
 
 Use a matching, validated driver installation and the separately built
-`meson8b-gst-stream` protocol2 SDK. The SDK provides its own glibc loader and
+`meson8b-gst-stream` protocol 3 SDK. The SDK provides its own glibc loader and
 complete library closure, so it runs as a separate process in this musl image.
 The image launcher reads SDK plugins from `/opt/meson8b-gst-sdk` and writes only
 its registry to `/var/cache/openlist-gstreamer`. Keep SDK/helper mounts read-only;
 do not use a bundle launcher that writes its registry into the SDK directory.
+
+Mount the runtime package’s `scripts/` directory with execute permission.
+OpenList runs `shared-transcode` directly. A custom
+`OPENLIST_MESON8B_SHARED_HELPER` must support both `--stream-ts` and
+`--sha256-stdin`. OpenList passes the already-open file on standard input
+for the independent audio identity checks. Upgrade the backend and mounted
+helper together. An absent or non-executable helper leaves ordinary FFmpeg available.
 
 Select the actual nodes by their `/sys/class/video4linux/*/name` values:
 `meson-video-decoder` and `meson-video-encoder`. GE2D may move the encoder from

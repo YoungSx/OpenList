@@ -45,7 +45,7 @@ func runLocalTranscode(ctx context.Context, job *Job, profile Profile, start, du
 	}
 	producer := mesonSharedArgs(job, profile, start, duration, ffmpegPath, args)
 	if producer != nil {
-		used, err := runSharedPipeline(ctx, "python3", producer, ffmpegPath, sharedConsumerArgs(args, false), job.Probe.FrameRate, stderr, sharedAudioSource{required: job.Probe.AudioCodec != "", path: job.SourceURL})
+		used, err := runSharedPipeline(ctx, producer[0], producer[1:], ffmpegPath, sharedConsumerArgs(args, false), job.Probe.FrameRate, stderr, sharedAudioSource{required: job.Probe.AudioCodec != "", path: job.SourceURL})
 		if used || ctx.Err() != nil {
 			return err
 		}
@@ -97,12 +97,9 @@ func mesonSharedArgs(job *Job, profile Profile, start, duration float64, ffmpegP
 	if err != nil || gop <= 0 || gop > 65535 {
 		return nil
 	}
-	helper := os.Getenv("OPENLIST_MESON8B_SHARED_HELPER")
-	if helper == "" {
-		helper = "/opt/meson8b-vcodec/current/scripts/shared-transcode.py"
-	}
+	helper := sharedHelper()
 	info, err := os.Stat(helper)
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
 		return nil
 	}
 	producer := []string{helper, job.SourceURL, "--stream-ts", "--bitrate", strconv.FormatInt(bitrate, 10),
@@ -214,13 +211,12 @@ func sharedRational(value string) (*big.Rat, error) {
 	return new(big.Rat).SetFrac64(int64(numerator), int64(denominator)), nil
 }
 
-const sharedSourceChecksum = `import hashlib,os
-h=hashlib.sha256()
-with os.fdopen(3,'rb') as source:
-    for block in iter(lambda:source.read(1024*1024),b''):
-        h.update(block)
-print(h.hexdigest())
-`
+func sharedHelper() string {
+	if path := os.Getenv("OPENLIST_MESON8B_SHARED_HELPER"); path != "" {
+		return path
+	}
+	return "/opt/meson8b-vcodec/current/scripts/shared-transcode"
+}
 
 type sharedSourceDigest struct {
 	value string
@@ -247,11 +243,10 @@ func hashSharedAudioSource(ctx context.Context, path string) (*sharedSourceDiges
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("shared audio source is not a regular file")
 	}
-	// The shared producer already requires Python. Its native SHA-256 avoids
-	// ARMv7's slower Go fallback while retaining a complete independent read.
-	// Pass the opened regular file, so the worker never reopens a mutable path.
-	checksum := exec.CommandContext(ctx, "python3", "-c", sharedSourceChecksum)
-	checksum.ExtraFiles = []*os.File{file}
+	// Keep the independent read bound to our open file. The native helper
+	// uses an optimized ARMv7 SHA-256 implementation and never reopens path.
+	checksum := exec.CommandContext(ctx, sharedHelper(), "--sha256-stdin")
+	checksum.Stdin = file
 	checksum.WaitDelay = 2 * time.Second
 	output, err := checksum.Output()
 	if err != nil {
